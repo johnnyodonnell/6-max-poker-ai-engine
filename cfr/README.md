@@ -41,6 +41,7 @@ box.sh            run a command on the box inside repo/cfr
 box_bg.sh         start a long job on the box, detached, logging to $SIXMAX_HOME/logs
 sync_to_box.sh    rsync this working tree to the box
 train_all.sh      train every table size and depth of a run, one after another
+restart_on_export.sh   restart the engine service whenever a depth is exported
 serve.sh, pm2.config.cjs   the engine service under pm2 (port 8791)
 deploy_web.sh     build the web app and copy it to the box
 ```
@@ -74,6 +75,7 @@ cfr/box.sh ./target/release/sixmax eval --players 6 --stack 200 --strat V=v1 --v
 cfr/box.sh ./target/release/sixmax match --run v1 --vs random --hands 20000      # real rules
 # 4. serve it (restart to pick up newly exported depths)
 cfr/box.sh 'echo v1 > $SIXMAX_HOME/current_run && pm2 restart sixmax-engine'
+cfr/box_bg.sh restart-v1 ./restart_on_export.sh train-v1   # or: restart after each export
 ```
 
 The service is started once with `pm2 start cfr/pm2.config.cjs && pm2 save`
