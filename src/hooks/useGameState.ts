@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useRef } from "react";
 import type { BetAction, GameState } from "../types";
 import {
   createTable,
@@ -10,8 +10,7 @@ import type { EngineState } from "../engine/game";
 import { loadTable, saveTable } from "../engine/saved";
 // The bots' engine. Swap this one import to plug in a different engine
 // (engine/random.ts is the original random bot, not served).
-import { bestMove, logHand, newMatch, onDecision } from "../engine/remote";
-import type { BotDecision } from "../engine/remote";
+import { bestMove, logHand, newMatch } from "../engine/remote";
 import { toGameState, fromBetAction } from "../engine/adapt";
 
 // Thrown when a bot can't move; carries the state reached so far (e.g. a
@@ -63,25 +62,14 @@ export function useGameState(): {
   gameOver: boolean;
   isProcessingBots: boolean;
   engineError: string | null;
-  decisions: BotDecision[];
 } {
   const [engine, setEngine] = useState<EngineState>(loadTable);
   const [busy, setBusy] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
-  const [decisions, setDecisions] = useState<BotDecision[]>([]);
   const engineRef = useRef(engine);
   // Bumped by every new run (and New Game): a bot run that finishes after
   // it has been superseded is discarded.
   const generation = useRef(0);
-
-  // The bots' decisions this hand, for the debug view.
-  useEffect(
-    () =>
-      onDecision((d) =>
-        setDecisions((prev) => (prev.length && prev[0].hand !== d.hand ? [d] : [...prev, d])),
-      ),
-    [],
-  );
 
   const set = useCallback((s: EngineState) => {
     engineRef.current = s;
@@ -118,7 +106,6 @@ export function useGameState(): {
   const dealHand = useCallback(() => {
     const s = engineRef.current;
     if (busy || engineError || (s.phase !== "waiting" && s.phase !== "hand-over")) return;
-    setDecisions([]);
     void run(startHand(s));
   }, [busy, engineError, run]);
 
@@ -143,7 +130,6 @@ export function useGameState(): {
     set(createTable());
     setBusy(false);
     setEngineError(null);
-    setDecisions([]);
   }, [set]);
 
   return {
@@ -155,6 +141,5 @@ export function useGameState(): {
     gameOver: engine.phase === "match-over",
     isProcessingBots: busy,
     engineError,
-    decisions,
   };
 }

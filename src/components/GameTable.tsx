@@ -9,7 +9,6 @@ import DealerButton from "./DealerButton";
 import ActionPanel from "./ActionPanel";
 import HandResult from "./HandResult";
 import DebugPanel from "./DebugPanel";
-import type { BotDecision } from "../engine/remote";
 import { STAGE_WIDTH, STAGE_HEIGHT, BET_POS } from "./layout";
 import "./GameTable.css";
 
@@ -20,32 +19,25 @@ interface GameTableProps {
   gameOver: boolean;
   onNewGame: () => void;
   isProcessingBots?: boolean;
+  // Show the bots' cards face up, and the toggle for it.
   faceUp?: boolean;
-  // Debug view: the toggle, and the bots' decisions this hand.
-  debug?: boolean;
-  onToggleDebug?: () => void;
-  decisions?: BotDecision[];
+  onToggleFaceUp?: () => void;
   // Set when a bot couldn't move (engine unreachable / error).
   engineError?: string | null;
   onRetry?: () => void;
 }
 
-// Window width kept clear on the left for the open debug panel (its width
-// plus margins; see DebugPanel.css), so it never covers the left-hand seats.
-const DEBUG_SIDEBAR = 410;
-
-// Scale the fixed-size stage to fit the window (less `reserved` pixels on the
-// left), preserving its aspect ratio.
-function useStageScale(reserved: number): number {
+// Scale the fixed-size stage to fit the window, preserving its aspect ratio.
+function useStageScale(): number {
   const compute = () =>
-    Math.min((window.innerWidth - reserved) / STAGE_WIDTH, window.innerHeight / STAGE_HEIGHT);
+    Math.min(window.innerWidth / STAGE_WIDTH, window.innerHeight / STAGE_HEIGHT);
   const [scale, setScale] = useState(compute);
   useEffect(() => {
     const onResize = () => setScale(compute());
     onResize();
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
-  }, [reserved]);
+  }, []);
   return scale;
 }
 
@@ -57,14 +49,11 @@ export default function GameTable({
   onNewGame,
   isProcessingBots = false,
   faceUp = false,
-  debug = false,
-  onToggleDebug,
-  decisions = [],
+  onToggleFaceUp,
   engineError = null,
   onRetry,
 }: GameTableProps) {
-  const reserved = debug && onToggleDebug ? DEBUG_SIDEBAR : 0;
-  const scale = useStageScale(reserved);
+  const scale = useStageScale();
   const winnerSeats = new Set(gameState.winners.map((w) => w.seat));
 
   const currentBetsTotal = gameState.players.reduce(
@@ -75,10 +64,8 @@ export default function GameTable({
   const handOver = gameState.phase === "hand_complete";
 
   return (
-    <div className="viewport" style={{ paddingLeft: reserved }}>
-      {onToggleDebug && (
-        <DebugPanel enabled={debug} onToggle={onToggleDebug} decisions={decisions} />
-      )}
+    <div className="viewport">
+      {onToggleFaceUp && <DebugPanel enabled={faceUp} onToggle={onToggleFaceUp} />}
 
       <div
         className="stage"
