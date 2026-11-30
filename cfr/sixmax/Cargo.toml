@@ -8,6 +8,11 @@ description = "The 6-max CFR engine's command line: card groups, trees, training
 name = "sixmax"
 path = "src/main.rs"
 
+[features]
+# The box has the GPU; build with --no-default-features elsewhere.
+default = ["gpu"]
+gpu = ["sixmax_cfr/gpu"]
+
 [dependencies]
 poker_core = { path = "../poker_core" }
 sixmax_cfr = { path = "../sixmax_cfr" }

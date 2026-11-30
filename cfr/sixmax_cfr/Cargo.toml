@@ -3,6 +3,12 @@ name = "sixmax_cfr"
 version = "0.1.0"
 edition = "2021"
 description = "Card groups, abstract betting trees and external-sampling MCCFR for 6-max NLHE"
+build = "build.rs"
+
+[features]
+# Turn solves' river work on the GPU (cuda/river.cu; needs nvcc, CUDA_HOME
+# or /usr/local/cuda).
+gpu = []
 
 [dependencies]
 poker_core = { path = "../poker_core" }
