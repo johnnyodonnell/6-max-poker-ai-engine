@@ -135,6 +135,9 @@ pub struct Engine {
     pub live_cfg: crate::live::LiveCfg,
     /// Live solves of recent hands.
     pub cache: crate::live::Cache,
+    /// Scales the table's bets and raises after the flop (1 = as trained):
+    /// a test opponent that uses sizes the table doesn't (`run@scale`).
+    pub bet_scale: f64,
 }
 
 pub fn street_index(s: Street) -> usize {
@@ -511,7 +514,18 @@ impl Engine {
         }
         six.sort_by_key(|d| d.strategy.meta.stack);
         hu.sort_by_key(|d| d.strategy.meta.stack);
-        Ok(Engine { abs, six, hu, live: false, live_cfg: crate::live::LiveCfg::default(), cache: crate::live::Cache::new(256) })
+        Ok(Engine { abs, six, hu, live: false, live_cfg: crate::live::LiveCfg::default(), cache: crate::live::Cache::new(256), bet_scale: 1.0 })
+    }
+
+    /// The real action abstract action `a` becomes at `s`, bets and raises
+    /// after the flop scaled by `bet_scale`.
+    pub fn real_of(&self, a: &Act, legal: &Legal, s: &State, pac: i32) -> Action {
+        let scaled = match *a {
+            Act::Bet { to, frac } if self.bet_scale != 1.0 && s.street != Street::Preflop => Act::Bet { to, frac: frac * self.bet_scale as f32 },
+            Act::Raise { to, frac } if self.bet_scale != 1.0 && s.street != Street::Preflop => Act::Raise { to, frac: frac * self.bet_scale as f32 },
+            x => x,
+        };
+        to_real(&scaled, legal, s.current_bet, pac)
     }
 
     /// The trained depth nearest `eff` chips in ratio.
@@ -608,7 +622,7 @@ impl Engine {
         let acts = t.actions(nd);
         let mut dist: Vec<(Action, f64)> = Vec::new();
         for a in 0..n {
-            let real = to_real(&acts[a], &legal, s.current_bet, pac);
+            let real = self.real_of(&acts[a], &legal, s, pac);
             dbg.options.push(Opt { label: acts[a].label(), action: action_label(&real), prob: p[a] });
             match dist.iter_mut().find(|m| m.0 == real) {
                 Some(m) => m.1 += p[a],
@@ -707,6 +721,85 @@ impl Engine {
         Ok(node)
     }
 
+    /// The table's play at real state `s` for the seat to act, for every
+    /// hand at once (`holes()` order): its real options and each hand's
+    /// probability of each (option-major, `p[o * H + h]`), exactly as
+    /// `table_decide` would play that hand there (the same tree, depth,
+    /// translation and, where the tree can't follow the hand, the same
+    /// equity heuristic with the same seed). Hands with weight 0 in `w` are
+    /// skipped (all 0). `stacks` and `seed` are the hand's.
+    pub fn table_play_all(&self, s: &State, stacks: [i32; SEATS], seed: u64, w: &[f64]) -> (Vec<Action>, Vec<f64>) {
+        let n = crate::live::showdown::H;
+        let hs = crate::live::showdown::holes();
+        let seat = s.to_act as usize;
+        // The walk doesn't depend on the seat's cards (only the replay's deck
+        // does): any two off the board, so hypothetical hands never clash.
+        let mut free = (0..52u8).filter(|c| !s.community.contains(c));
+        let hole = [free.next().unwrap(), free.next().unwrap()];
+        let v = View {
+            bot: seat,
+            button: s.button as usize,
+            stacks,
+            hole,
+            board: s.community.clone(),
+            actions: s.actions.iter().map(|a| HistAction { seat: a.seat, kind: a.kind, to: a.to }).collect(),
+            seed,
+            human: None,
+        };
+        let legal = s.legal().expect("a decision");
+        let mut opts: Vec<Action> = Vec::new();
+        let index_of = |a: Action, opts: &mut Vec<Action>| match opts.iter().position(|x| *x == a) {
+            Some(i) => i,
+            None => {
+                opts.push(a);
+                opts.len() - 1
+            }
+        };
+        let walked = self.depth_at(&v, s, seat).ok_or("no strategies".to_string()).and_then(|(d, _, _)| self.walk(&v, &d.tree, &mut Vec::new()).map(|node| (d, node)));
+        match walked {
+            Ok((d, node)) => {
+                let t = &d.tree;
+                let nd = &t.nodes[node as usize];
+                let me = &s.players[seat];
+                let pac = s.pot + s.players.iter().map(|p| p.bet).sum::<i32>() + (s.current_bet - me.bet);
+                let acts = t.actions(nd);
+                let to: Vec<usize> = acts.iter().map(|a| index_of(self.real_of(a, &legal, s, pac), &mut opts)).collect();
+                let mut p = vec![0f64; opts.len() * n];
+                let mut q = [0f64; MAX_ACTIONS];
+                let street = street_index(s.street);
+                for h in 0..n {
+                    if w[h] == 0.0 {
+                        continue;
+                    }
+                    d.strategy.probs(t, node, self.abs.bucket(street, hs[h], &s.community), &mut q);
+                    for a in 0..acts.len() {
+                        p[to[a] * n + h] += q[a];
+                    }
+                }
+                (opts, p)
+            }
+            Err(_) => {
+                // The equity heuristic, hand by hand (deterministic per seed).
+                let opps = (0..SEATS).filter(|&i| i != seat && matches!(s.players[i].status, Status::Active | Status::AllIn)).count();
+                let eseed = hand_seed(seed, 1000 + s.actions.len());
+                let mut pick = vec![usize::MAX; n];
+                for h in 0..n {
+                    if w[h] != 0.0 {
+                        let eq = equity_vs_random(hs[h], &s.community, opps.min(5), eseed);
+                        pick[h] = index_of(fallback_action(eq, opps, &legal, s), &mut opts);
+                    }
+                }
+                let mut p = vec![0f64; opts.len() * n];
+                for h in 0..n {
+                    if pick[h] != usize::MAX {
+                        p[pick[h] * n + h] = 1.0;
+                    }
+                }
+                (opts, p)
+            }
+        }
+    }
+
     /// Each of `seats`' ranges after the hand's first `upto` actions as the
     /// table would have played them: per hand (`holes()` order), the product
     /// of the table's probabilities of the real actions that seat took, each
@@ -761,7 +854,7 @@ impl Engine {
                     .enumerate()
                     .filter(|(_, a)| {
                         let mut x = st.clone();
-                        x.apply(to_real(a, &legal, st.current_bet, pac));
+                        x.apply(self.real_of(a, &legal, st, pac));
                         let r = x.actions.last().unwrap();
                         (r.kind, r.to) == (real.kind, real.to)
                     })

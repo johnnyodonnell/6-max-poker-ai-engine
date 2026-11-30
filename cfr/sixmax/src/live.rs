@@ -5,8 +5,28 @@
 //!       time live solves and their exploitability on real two-player spots
 //!       (the table playing every seat until one comes up)
 //!
+//!   releasetest --run RUN --hands N [--opp RUN[@SCALE] | --opp-bot NAME]
+//!               [--seed 1] [--tag NAME] [--threads T] [--progress-min 10]
+//!               [live flags]
+//!       the release test: whole freeze-out matches as in the app (six
+//!       seats at 100bb, blinds 1/2, a new match when seat 0 busts or one
+//!       player has every chip). Seat 0 plays "you": the table only (`--opp`,
+//!       default the same run; `run@1.35` bets 1.35x its sizes) or a scripted
+//!       bot (`--opp-bot random|station|maniac`). Seats 1-5 are the engine
+//!       with live solving against seat 0. Every live decision is scored
+//!       against the table's (`sixmax_cfr::score`; not against scripted
+//!       bots), and seat 0's chips are counted as the cross-check. A progress
+//!       line goes to $SIXMAX_HOME/logs/release-test.log every
+//!       --progress-min minutes; every hand is saved to
+//!       $SIXMAX_HOME/evals/release/TAG.tsv.
+//!
 //! Live flags (every live command): --turn-iters N, --river-iters N,
 //! --gpu on|off, --gpu-slots N.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use rand::rngs::SmallRng;
 use rand::seq::SliceRandom;
@@ -17,7 +37,10 @@ use poker_core::rules::{Phase, State, Street, SEATS};
 use sixmax_cfr::engine::{replay, Engine, HistAction, View};
 use sixmax_cfr::live::{self, subgame::two_left};
 
-use crate::util::{flag, log, num, sixmax_home};
+use sixmax_cfr::score::{advantage, Adv};
+
+use crate::play::{bot_action, Seat};
+use crate::util::{flag, log, num, sixmax_home, threads};
 
 /// Load a run's engine with the live flags applied (live solving on).
 pub fn load_engine(args: &[String]) -> Engine {
@@ -143,5 +166,220 @@ pub fn livebench_cmd(args: &[String]) {
             "  {it:5} iterations: {m:6.0} ms mean, {med:6.0} median, {max:6.0} max | exploitability {xm:.2}% of the pot mean, {xmed:.2}% median, {xmax:.2}% max | up to {nodes} decision nodes, {} MB",
             floats * 4 >> 20
         ));
+    }
+}
+
+/// One hand of the release test.
+#[derive(Clone, Copy, Default)]
+struct Rec {
+    /// Seat 0's chips won (negative: lost), against its stack at the start
+    /// of the hand.
+    chips: f64,
+    /// The live seats' advantage over their table, summed over the hand's
+    /// live decisions (chips; against seat 0's exact range, and its real hand).
+    adv: Adv,
+    /// Players dealt in.
+    players: u8,
+}
+
+/// Mean and 95% half-width of per-hand chips, in bb/100.
+fn bb100(x: impl Iterator<Item = f64>) -> (f64, f64, usize) {
+    let v: Vec<f64> = x.collect();
+    let n = v.len().max(1) as f64;
+    let m = v.iter().sum::<f64>() / n;
+    let var = v.iter().map(|y| (y - m) * (y - m)).sum::<f64>() / (n - 1.0).max(1.0);
+    (m / 2.0 * 100.0, 1.96 * (var / n).sqrt() / 2.0 * 100.0, v.len())
+}
+
+fn hms(d: Duration) -> String {
+    let s = d.as_secs();
+    format!("{}h{:02}m", s / 3600, (s / 60) % 60)
+}
+
+/// Seat 0's player in the release test.
+enum You<'a> {
+    Table(&'a Engine),
+    Bot(Seat),
+}
+
+pub fn releasetest_cmd(args: &[String]) {
+    let run = flag(args, "--run").expect("--run RUN");
+    let hands: u64 = num(args, "--hands", 1000u64);
+    let seed: u64 = num(args, "--seed", 1);
+    let nthreads: usize = num(args, "--threads", threads());
+    let every = Duration::from_secs(num(args, "--progress-min", 10u64) * 60);
+    let opp_spec = flag(args, "--opp");
+    let opp_bot = flag(args, "--opp-bot");
+    let me = load_engine(args);
+    // Seat 0: the same table (no second load), another run, or a bot.
+    let other: Option<Engine> = match &opp_spec {
+        Some(spec) if spec != &run => {
+            let (name, scale) = spec.split_once('@').map(|(a, b)| (a.to_string(), b.parse::<f64>().expect("RUN@SCALE"))).unwrap_or((spec.clone(), 1.0));
+            let abs_dir = sixmax_home().join("data").join(flag(args, "--abs").unwrap_or("g200".into()));
+            let mut e = Engine::load(&abs_dir, &sixmax_home().join("strategies").join(&name)).expect("load the opponent");
+            e.bet_scale = scale;
+            Some(e)
+        }
+        _ => None,
+    };
+    let you = match opp_bot.as_deref() {
+        Some("random") => You::Bot(Seat::Random),
+        Some("station") => You::Bot(Seat::Station),
+        Some("maniac") => You::Bot(Seat::Maniac),
+        Some(b) => panic!("--opp-bot random|station|maniac, not {b}"),
+        None => You::Table(other.as_ref().unwrap_or(&me)),
+    };
+    let you_name = opp_bot.clone().or(opp_spec.clone()).unwrap_or(run.clone());
+    let tag = flag(args, "--tag").unwrap_or(format!("{run}-vs-{}-{hands}-{seed}", you_name.replace('@', "x")));
+    let dir = sixmax_home().join("evals").join("release");
+    std::fs::create_dir_all(&dir).expect("evals dir");
+    let log_path = sixmax_home().join("logs").join("release-test.log");
+    let mut logf = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).expect("release-test.log");
+    let mut say = |msg: String| {
+        log(msg.clone());
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let _ = writeln!(logf, "[{}] {msg}", chrono_like(t));
+    };
+    say(format!(
+        "release test {tag}: {run} with live solving (turn {} iterations, river {}) in seats 1-5 against {you_name} in seat 0, {hands} hands of freeze-out matches, seed {seed}, {nthreads} threads",
+        me.live_cfg.turn_iters, me.live_cfg.river_iters
+    ));
+
+    let next = AtomicU64::new(0);
+    let done = AtomicBool::new(false);
+    let recs: Mutex<Vec<Rec>> = Mutex::new(Vec::with_capacity(hands as usize));
+    let live_n = AtomicU64::new(0);
+    let t0 = Instant::now();
+    let scoring = matches!(you, You::Table(_));
+    let summary = |recs: &[Rec]| -> String {
+        let (sm, sc, n) = bb100(recs.iter().map(|r| r.adv.g));
+        let (cm, cc, _) = bb100(recs.iter().map(|r| -r.chips));
+        let (fm, fc, _) = bb100(recs.iter().map(|r| r.adv.full));
+        let dec: u32 = recs.iter().map(|r| r.adv.decisions).sum();
+        let nr: u32 = recs.iter().map(|r| r.adv.no_range).sum();
+        let miss: u32 = recs.iter().map(|r| r.adv.range_misses).sum();
+        let mut line = format!("{n} hands, {dec} live decisions");
+        if scoring {
+            line += &format!(" | scored live - table {sm:+.2} ± {sc:.2} bb/100 (on seat 0's real hand {fm:+.2} ± {fc:.2})");
+        }
+        line += &format!(" | chips: seat 0 lost {cm:+.2} ± {cc:.2} bb/100");
+        if nr > 0 || miss > 0 {
+            line += &format!(" | {nr} decisions without an exact range, {miss} range misses");
+        }
+        line
+    };
+    std::thread::scope(|sc| {
+        // Progress.
+        sc.spawn(|| {
+            let mut last = Instant::now();
+            while !done.load(Relaxed) {
+                std::thread::sleep(Duration::from_secs(5));
+                if last.elapsed() >= every {
+                    last = Instant::now();
+                    let r = recs.lock().unwrap().clone();
+                    let k = r.len() as f64;
+                    let el = t0.elapsed();
+                    let eta = if k > 0.0 { Duration::from_secs_f64(el.as_secs_f64() * (hands as f64 - k) / k) } else { Duration::ZERO };
+                    let line = format!("progress {:.1}%: {} | {} elapsed, about {} to go", k / hands as f64 * 100.0, summary(&r), hms(el), hms(eta));
+                    log(line.clone());
+                    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(sixmax_home().join("logs").join("release-test.log")) {
+                        let _ = writeln!(f, "[{}] {tag}: {line}", chrono_like(t));
+                    }
+                }
+            }
+        });
+        let workers: Vec<_> = (0..nthreads)
+            .map(|th| {
+                let (me, you, next, recs, live_n) = (&me, &you, &next, &recs, &live_n);
+                sc.spawn(move || {
+                    let mut rng = SmallRng::seed_from_u64(seed ^ (th as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let mut s = State::new_table([200; SEATS], Some(0));
+                    loop {
+                        if next.fetch_add(1, Relaxed) >= hands {
+                            return;
+                        }
+                        let mut deck: Vec<Card> = (0..52).collect();
+                        deck.shuffle(&mut rng);
+                        s.start_hand(deck.clone());
+                        if s.phase == Phase::MatchOver {
+                            s = State::new_table([200; SEATS], Some(0));
+                            s.button = rng.gen_range(0..SEATS) as i32;
+                            s.start_hand(deck);
+                        }
+                        let stacks: [i32; SEATS] = std::array::from_fn(|i| s.players[i].stack + s.players[i].commit);
+                        let hseed: u64 = rng.gen();
+                        let mut rec = Rec { players: s.players.iter().filter(|p| p.stack + p.commit > 0).count() as u8, ..Rec::default() };
+                        let mut you_exact = true;
+                        while !s.hand_done() {
+                            if s.phase == Phase::StreetComplete {
+                                s.advance_street();
+                                continue;
+                            }
+                            let seat = s.to_act as usize;
+                            let action = if seat == 0 {
+                                match you {
+                                    You::Bot(kind) => bot_action(*kind, &s, &mut rng),
+                                    You::Table(e) => {
+                                        let v = view_at(&s, stacks, hseed, None);
+                                        let d = e.table_decide(&v, &s, &mut rng).unwrap_or_else(|err| panic!("seat 0: {err}"));
+                                        if d.debug.fallback.is_some() {
+                                            you_exact = false;
+                                        }
+                                        d.action
+                                    }
+                                }
+                            } else {
+                                let v = view_at(&s, stacks, hseed, Some(0));
+                                let d = me.decide(&v, &mut rng).unwrap_or_else(|err| panic!("seat {seat}: {err}"));
+                                if d.debug.live.is_some() {
+                                    live_n.fetch_add(1, Relaxed);
+                                    if let You::Table(e) = you {
+                                        rec.adv += advantage(me, e, &s, seat, 0, stacks, hseed, &d.dist, you_exact);
+                                    } else {
+                                        rec.adv.decisions += 1;
+                                    }
+                                }
+                                d.action
+                            };
+                            s.apply(action);
+                        }
+                        rec.chips = (s.players[0].stack - stacks[0]) as f64;
+                        recs.lock().unwrap().push(rec);
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        done.store(true, Relaxed);
+    });
+    let r = recs.into_inner().unwrap();
+    let path = dir.join(format!("{tag}.tsv"));
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&path).expect("tsv"));
+    writeln!(f, "hand\tplayers\tseat0_chips\tadv\tadv_full\tlive_decisions\tno_range\trange_misses").unwrap();
+    for (i, x) in r.iter().enumerate() {
+        writeln!(f, "{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", x.players, x.chips, x.adv.g, x.adv.full, x.adv.decisions, x.adv.no_range, x.adv.range_misses).unwrap();
+    }
+    drop(f);
+    let (sm, sci, _) = bb100(r.iter().map(|x| x.adv.g));
+    let verdict = if !scoring {
+        "no verdict (seat 0 is a scripted bot: chips only)".to_string()
+    } else if sm - sci > 0.0 {
+        "PASS: live solving + table beats the table alone (95% interval above zero)".to_string()
+    } else {
+        "NOT PASSED: the 95% interval doesn't lie above zero".to_string()
+    };
+    say(format!("{tag} finished in {}: {} | {verdict} | per hand: {}", hms(t0.elapsed()), summary(&r), path.display()));
+    let _ = live_n;
+}
+
+/// Local time as YYYY-MM-DD HH:MM:SS (UTC offset from the TZ the box runs).
+fn chrono_like(t: u64) -> String {
+    let out = std::process::Command::new("date").arg("-d").arg(format!("@{t}")).arg("+%Y-%m-%d %H:%M:%S").output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => t.to_string(),
     }
 }

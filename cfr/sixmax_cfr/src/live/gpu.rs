@@ -133,6 +133,7 @@ impl Drop for Slot {
 
 /// One turn solve's river work on the GPU.
 pub struct GpuRiver {
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     ctx: *mut c_void,
     nch: usize,
     #[allow(dead_code)]

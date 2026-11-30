@@ -143,14 +143,14 @@ use rand::{Rng, SeedableRng};
 use sixmax_cfr::engine::{Engine, HistAction, View};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Seat {
+pub(crate) enum Seat {
     Engine,
     Random,
     Station,
     Maniac,
 }
 
-fn bot_action(kind: Seat, s: &State, rng: &mut SmallRng) -> Action {
+pub(crate) fn bot_action(kind: Seat, s: &State, rng: &mut SmallRng) -> Action {
     let legal = s.legal().unwrap();
     let passive = Action::new(if legal.can_check { ActionType::Check } else { ActionType::Call });
     match kind {
