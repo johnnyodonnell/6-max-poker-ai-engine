@@ -24,6 +24,10 @@
 //! stack's bet translated to all-in while the real hand goes on, ...) an
 //! equity heuristic plays instead (`fallback_action`), and the debug output
 //! says why.
+//!
+//! With live solving on (`Engine::live`), turn and river decisions in a
+//! two-player pot against the human are solved live instead (`crate::live`);
+//! if a live solve fails, the table decides and the debug output says why.
 
 use std::path::Path;
 
@@ -65,6 +69,9 @@ pub struct View {
     /// Per-hand seed: keeps the translation of earlier actions stable across
     /// the bot's decisions in one hand.
     pub seed: u64,
+    /// The human's seat, if a human plays (live solving is only against
+    /// the human).
+    pub human: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -94,11 +101,20 @@ pub struct Debug {
     pub chosen: String,
     /// Why the equity heuristic was used, if it was.
     pub fallback: Option<String>,
+    /// Set when the decision was solved live.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<crate::live::LiveDebug>,
+    /// Why a decision that qualified for live solving was played from the
+    /// table instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_error: Option<String>,
 }
 
 pub struct Decision {
     pub action: Action,
     pub debug: Debug,
+    /// The probabilities the action was sampled from, over real actions.
+    pub dist: Vec<(Action, f64)>,
 }
 
 /// One trained table size and stack depth.
@@ -113,9 +129,15 @@ pub struct Engine {
     pub six: Vec<Depth>,
     /// Heads-up depths, sorted by stack.
     pub hu: Vec<Depth>,
+    /// Solve turn and river decisions in two-player pots against the human
+    /// live (`crate::live`). Off after `load`.
+    pub live: bool,
+    pub live_cfg: crate::live::LiveCfg,
+    /// Live solves of recent hands.
+    pub cache: crate::live::Cache,
 }
 
-fn street_index(s: Street) -> usize {
+pub fn street_index(s: Street) -> usize {
     match s {
         Street::Preflop => 0,
         Street::Flop => 1,
@@ -139,7 +161,7 @@ pub fn action_label(a: &Action) -> String {
     }
 }
 
-fn hand_seed(seed: u64, i: usize) -> u64 {
+pub fn hand_seed(seed: u64, i: usize) -> u64 {
     seed ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
@@ -185,6 +207,22 @@ fn start(v: &View) -> Result<State, String> {
     s.start_hand(deck_for(v)?);
     if s.phase != Phase::Betting || s.button as usize != v.button {
         return Err("couldn't deal the hand as the app did".into());
+    }
+    Ok(s)
+}
+
+/// The state at the start of `street` (betting open), whose history is the
+/// hand's first `n` actions.
+pub fn state_at_street(v: &View, n: usize, street: Street) -> Result<State, String> {
+    let mut s = start(v)?;
+    for (i, a) in v.actions[..n].iter().enumerate() {
+        step(&mut s, a, i)?;
+    }
+    while s.phase == Phase::StreetComplete && s.street < street {
+        s.advance_street();
+    }
+    if s.street != street || s.phase != Phase::Betting {
+        return Err(format!("no betting at the start of the {street:?}"));
     }
     Ok(s)
 }
@@ -473,7 +511,7 @@ impl Engine {
         }
         six.sort_by_key(|d| d.strategy.meta.stack);
         hu.sort_by_key(|d| d.strategy.meta.stack);
-        Ok(Engine { abs, six, hu })
+        Ok(Engine { abs, six, hu, live: false, live_cfg: crate::live::LiveCfg::default(), cache: crate::live::Cache::new(256) })
     }
 
     /// The trained depth nearest `eff` chips in ratio.
@@ -486,27 +524,57 @@ impl Engine {
         })
     }
 
-    /// The bot's decision.
-    pub fn decide(&self, v: &View, rng: &mut SmallRng) -> Result<Decision, String> {
-        let s = replay(v)?;
-        let legal = s.legal().ok_or("no legal actions")?;
-        let (map, players, missing) = seat_map(&s);
-        let mut back = [usize::MAX; SEATS];
-        for (real, t) in map.iter().enumerate() {
-            if let Some(t) = t {
-                back[*t] = real;
-            }
-        }
-        // The effective stack: the bot's against the deepest other player
-        // still in the hand (stacks at the start of the hand).
+    /// The trained depth `decide` uses for `seat` at state `s` (the hand's
+    /// actions so far): the table size by the players dealt in, and the depth
+    /// nearest the effective stack (the seat's stack at the start of the hand
+    /// against the deepest other player still in the hand). Also returns the
+    /// effective stack. None if nothing is trained for the table size.
+    pub fn depth_at(&self, v: &View, s: &State, seat: usize) -> Option<(&Depth, i32, (bool, usize))> {
+        let players = s.players.iter().filter(|p| p.status != Status::Out).count();
         let deepest = (0..SEATS)
-            .filter(|&i| i != v.bot && matches!(s.players[i].status, Status::Active | Status::AllIn))
+            .filter(|&i| i != seat && matches!(s.players[i].status, Status::Active | Status::AllIn))
             .map(|i| v.stacks[i])
             .max()
-            .unwrap_or(v.stacks[v.bot]);
-        let eff = v.stacks[v.bot].min(deepest);
-        let list = if players == 2 { &self.hu } else { &self.six };
-        let depth = Engine::pick(list, eff).ok_or("no strategies for this table size")?;
+            .unwrap_or(v.stacks[seat]);
+        let eff = v.stacks[seat].min(deepest);
+        let hu = players == 2;
+        let list = if hu { &self.hu } else { &self.six };
+        let d = Engine::pick(list, eff)?;
+        let idx = list.iter().position(|x| std::ptr::eq(x, d)).unwrap();
+        Some((d, eff, (hu, idx)))
+    }
+
+    fn depth_by_index(&self, (hu, i): (bool, usize)) -> &Depth {
+        if hu {
+            &self.hu[i]
+        } else {
+            &self.six[i]
+        }
+    }
+
+    /// The bot's decision: solved live when it qualifies (`crate::live`),
+    /// otherwise from the table.
+    pub fn decide(&self, v: &View, rng: &mut SmallRng) -> Result<Decision, String> {
+        let s = replay(v)?;
+        let mut live_error = None;
+        if self.live {
+            if let Some(seats) = crate::live::eligible(v, &s) {
+                match crate::live::decide(self, v, &s, seats, rng) {
+                    Ok(d) => return Ok(d),
+                    Err(e) => live_error = Some(e),
+                }
+            }
+        }
+        let mut d = self.table_decide(v, &s, rng)?;
+        d.debug.live_error = live_error;
+        Ok(d)
+    }
+
+    /// The table's decision at `s` (the replayed state of `v`).
+    pub fn table_decide(&self, v: &View, s: &State, rng: &mut SmallRng) -> Result<Decision, String> {
+        let legal = s.legal().ok_or("no legal actions")?;
+        let (_, players, _) = seat_map(s);
+        let (depth, eff, _) = self.depth_at(v, s, v.bot).ok_or("no strategies for this table size")?;
         let t = &depth.tree;
         let mut dbg = Debug {
             table: if players == 2 { "heads-up".into() } else { format!("6-max ({players} players)") },
@@ -516,16 +584,16 @@ impl Engine {
             street: street_name(s.street).into(),
             ..Debug::default()
         };
-        let node = self.walk(v, t, &map, &back, missing, &mut dbg.path);
+        let node = self.walk(v, t, &mut dbg.path);
         let opps = (0..SEATS).filter(|&i| i != v.bot && matches!(s.players[i].status, Status::Active | Status::AllIn)).count();
         let node = match node {
             Ok(n) => n,
             Err(why) => {
                 dbg.fallback = Some(why);
                 let eq = equity_vs_random(v.hole, &s.community, opps.min(5), hand_seed(v.seed, 1000 + s.actions.len()));
-                let action = fallback_action(eq, opps, &legal, &s);
+                let action = fallback_action(eq, opps, &legal, s);
                 dbg.chosen = format!("{} (equity {:.0}% against {opps} random hand{})", action_label(&action), eq * 100.0, if opps == 1 { "" } else { "s" });
-                return Ok(Decision { action, debug: dbg });
+                return Ok(Decision { action, debug: dbg, dist: vec![(action, 1.0)] });
             }
         };
         let nd = &t.nodes[node as usize];
@@ -550,7 +618,7 @@ impl Engine {
         let total: f64 = dist.iter().map(|m| m.1).sum();
         let mut x = rng.gen::<f64>() * total;
         let mut action = dist.last().unwrap().0;
-        for (a, w) in &dist {
+        for (a, w) in dist.iter() {
             if x < *w {
                 action = *a;
                 break;
@@ -565,12 +633,23 @@ impl Engine {
         });
         dbg.node = Some(node);
         dbg.chosen = action_label(&action);
-        Ok(Decision { action, debug: dbg })
+        Ok(Decision { action, debug: dbg, dist })
     }
 
-    /// The tree's node at the bot's decision, walking the real history; or
-    /// why the tree can't follow it.
-    fn walk(&self, v: &View, t: &Tree, map: &[Option<usize>; SEATS], back: &[usize; SEATS], missing: usize, path: &mut Vec<String>) -> Result<u32, String> {
+    /// Walk tree `t` along the hand's first `upto` real actions, calling
+    /// `visit(i, node, k, before)` at each: the node where real action `i`
+    /// was taken, the abstract edge `k` it translated to (seeded per hand,
+    /// as at every decision) and the real state just before it. Returns the
+    /// node after them and the state, or why the tree can't follow the hand.
+    pub fn follow(&self, v: &View, t: &Tree, upto: usize, path: &mut Vec<String>, mut visit: impl FnMut(usize, u32, usize, &State)) -> Result<(u32, State), String> {
+        let mut s = start(v)?;
+        let (map, _, missing) = seat_map(&s);
+        let mut back = [usize::MAX; SEATS];
+        for (real, t) in map.iter().enumerate() {
+            if let Some(t) = t {
+                back[*t] = real;
+            }
+        }
         let mut node = 0u32;
         for k in 0..missing {
             let nd = &t.nodes[node as usize];
@@ -578,12 +657,11 @@ impl Engine {
             let f = t.actions(nd).iter().position(|a| *a == Act::Fold).ok_or("no fold for an empty seat")?;
             node = t.children(nd)[f];
         }
-        let mut s = start(v)?;
-        for (i, a) in v.actions.iter().enumerate() {
+        for (i, a) in v.actions[..upto].iter().enumerate() {
             while s.phase == Phase::StreetComplete {
                 s.advance_street();
             }
-            skip_real_allins(t, &mut node, &s, back, path);
+            skip_real_allins(t, &mut node, &s, &back, path);
             let nd = &t.nodes[node as usize];
             if nd.player == TERMINAL {
                 return Err("the abstract hand ended before the real one".into());
@@ -591,18 +669,34 @@ impl Engine {
             if Some(nd.player as usize) != map[a.seat] || nd.street as usize != street_index(s.street) {
                 return Err("the abstract and real betting diverged".into());
             }
+            let before = s.clone();
             step(&mut s, a, i)?;
             let ha = s.actions.last().unwrap();
             let acts = t.actions(nd);
             let mut trng = SmallRng::seed_from_u64(hand_seed(v.seed, i));
             let k = translate(acts, ha, &mut trng);
             path.push(format!("{}: {}", position_name(t.players, nd.player as usize), acts[k].label()));
+            visit(i, node, k, &before);
             node = t.children(nd)[k];
         }
+        Ok((node, s))
+    }
+
+    /// The tree's node at the bot's decision, walking the real history; or
+    /// why the tree can't follow it.
+    fn walk(&self, v: &View, t: &Tree, path: &mut Vec<String>) -> Result<u32, String> {
+        let (mut node, mut s) = self.follow(v, t, v.actions.len(), path, |_, _, _, _| {})?;
         while s.phase == Phase::StreetComplete {
             s.advance_street();
         }
-        skip_real_allins(t, &mut node, &s, back, path);
+        let (map, _, _) = seat_map(&s);
+        let mut back = [usize::MAX; SEATS];
+        for (real, t) in map.iter().enumerate() {
+            if let Some(t) = t {
+                back[*t] = real;
+            }
+        }
+        skip_real_allins(t, &mut node, &s, &back, path);
         let nd = &t.nodes[node as usize];
         if nd.player == TERMINAL {
             return Err("the abstract hand already ended".into());
@@ -611,5 +705,85 @@ impl Engine {
             return Err("the abstract and real turns diverged".into());
         }
         Ok(node)
+    }
+
+    /// Each of `seats`' ranges after the hand's first `upto` actions as the
+    /// table would have played them: per hand (`holes()` order), the product
+    /// of the table's probabilities of the real actions that seat took, each
+    /// taken in the tree and depth `decide` used for it then (`depth_at`),
+    /// with the same translation of everyone's sizes. An action's probability
+    /// is that of every abstract action that becomes exactly that real action
+    /// at that state (as `decide` merges them), or, for a real size no
+    /// abstract action makes (an off-menu size), of the one it translates to.
+    /// Where the real hand leaves a tree, that tree's walk stops and the rest
+    /// of its actions count as uninformative. Hands touching the board of an
+    /// action's street get 0. This is the plain guess: no hedges.
+    pub fn table_ranges(&self, v: &View, upto: usize, seats: [usize; 2]) -> Result<[Vec<f32>; 2], String> {
+        let hs = crate::live::showdown::holes();
+        let n = crate::live::showdown::H;
+        let mut r = [vec![1f32; n], vec![1f32; n]];
+        // The depth each of the two seats' actions was decided with.
+        let mut which: Vec<Option<(bool, usize)>> = vec![None; upto];
+        let mut s = start(v)?;
+        for i in 0..upto {
+            while s.phase == Phase::StreetComplete {
+                s.advance_street();
+            }
+            let a = &v.actions[i];
+            if seats.contains(&a.seat) {
+                which[i] = self.depth_at(v, &s, a.seat).map(|x| x.2);
+            }
+            step(&mut s, a, i)?;
+        }
+        let mut groups: Vec<(bool, usize)> = which.iter().flatten().copied().collect();
+        groups.sort();
+        groups.dedup();
+        let mut p = [0f64; MAX_ACTIONS];
+        for g in groups {
+            let d = self.depth_by_index(g);
+            let t = &d.tree;
+            let _ = self.follow(v, t, upto, &mut Vec::new(), |i, node, k, st| {
+                if which[i] != Some(g) {
+                    return;
+                }
+                let q = seats.iter().position(|&x| x == v.actions[i].seat).unwrap();
+                let nd = &t.nodes[node as usize];
+                let street = nd.street as usize;
+                let board = &st.community[..[0, 3, 4, 5][street]];
+                // The abstract actions that make the real one.
+                let real = &v.actions[i];
+                let legal = st.legal().expect("a decision");
+                let me = &st.players[real.seat];
+                let pac = st.pot + st.players.iter().map(|p| p.bet).sum::<i32>() + (st.current_bet - me.bet);
+                let mut take: Vec<usize> = t
+                    .actions(nd)
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| {
+                        let mut x = st.clone();
+                        x.apply(to_real(a, &legal, st.current_bet, pac));
+                        let r = x.actions.last().unwrap();
+                        (r.kind, r.to) == (real.kind, real.to)
+                    })
+                    .map(|(j, _)| j)
+                    .collect();
+                if take.is_empty() {
+                    take.push(k);
+                }
+                for (h, w) in r[q].iter_mut().enumerate() {
+                    if *w == 0.0 {
+                        continue;
+                    }
+                    let [a, b] = hs[h];
+                    if board.contains(&a) || board.contains(&b) {
+                        *w = 0.0;
+                        continue;
+                    }
+                    d.strategy.probs(t, node, self.abs.bucket(street, [a, b], board), &mut p);
+                    *w *= take.iter().map(|&j| p[j]).sum::<f64>() as f32;
+                }
+            });
+        }
+        Ok(r)
     }
 }

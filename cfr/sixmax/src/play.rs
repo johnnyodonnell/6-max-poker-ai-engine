@@ -193,7 +193,11 @@ fn bot_action(kind: Seat, s: &State, rng: &mut SmallRng) -> Action {
 pub fn match_cmd(args: &[String]) {
     let run = flag(args, "--run").expect("--run RUN");
     let abs_dir = sixmax_home().join("data").join(flag(args, "--abs").unwrap_or("g200".into()));
-    let engine = Engine::load(&abs_dir, &sixmax_home().join("strategies").join(&run)).expect("load engine");
+    let mut engine = Engine::load(&abs_dir, &sixmax_home().join("strategies").join(&run)).expect("load engine");
+    // --live: solve live against the seat playing the human's part: the
+    // hero itself (table only) against engines, else the seat after the hero.
+    engine.live = args.iter().any(|a| a == "--live");
+    let live = engine.live;
     log(format!(
         "engine {run}: 6-max depths {:?}bb, heads-up depths {:?}bb",
         engine.six.iter().map(|d| d.strategy.meta.stack / 2).collect::<Vec<_>>(),
@@ -211,19 +215,21 @@ pub fn match_cmd(args: &[String]) {
     let random_stacks = flag(args, "--stacks").as_deref() == Some("random");
     let fixed: i32 = flag(args, "--stacks").and_then(|s| s.parse().ok()).unwrap_or(200);
     let (decisions, fallbacks) = (AtomicU64::new(0), AtomicU64::new(0));
+    let (live_decisions, live_errors) = (AtomicU64::new(0), AtomicU64::new(0));
     let results = Mutex::new(Vec::<f64>::new());
     let reasons = Mutex::new(std::collections::BTreeMap::<String, u64>::new());
     let nthreads = threads() as u64;
     let t0 = std::time::Instant::now();
     std::thread::scope(|sc| {
         for th in 0..nthreads {
-            let (engine, decisions, fallbacks, results, reasons) = (&engine, &decisions, &fallbacks, &results, &reasons);
+            let (engine, decisions, fallbacks, results, reasons, live_decisions, live_errors) = (&engine, &decisions, &fallbacks, &results, &reasons, &live_decisions, &live_errors);
             sc.spawn(move || {
                 let mut rng = SmallRng::seed_from_u64(0xBEEF ^ (th + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 let mut mine = Vec::new();
                 let mut h = th;
                 while h < hands {
                     let hero = (h % SEATS as u64) as usize;
+                    let human = live.then(|| if others == Seat::Engine { hero } else { (hero + 1) % SEATS });
                     let mut stacks = [fixed; SEATS];
                     if random_stacks {
                         for st in stacks.iter_mut() {
@@ -266,9 +272,17 @@ pub fn match_cmd(args: &[String]) {
                                 board: s.community.clone(),
                                 actions: s.actions.iter().map(|a| HistAction { seat: a.seat, kind: a.kind, to: a.to }).collect(),
                                 seed,
+                                human,
                             };
                             let d = engine.decide(&v, &mut rng).unwrap_or_else(|e| panic!("engine error: {e}"));
                             decisions.fetch_add(1, Relaxed);
+                            if d.debug.live.is_some() {
+                                live_decisions.fetch_add(1, Relaxed);
+                            }
+                            if let Some(why) = &d.debug.live_error {
+                                live_errors.fetch_add(1, Relaxed);
+                                *reasons.lock().unwrap().entry(format!("live solve failed: {why}")).or_default() += 1;
+                            }
                             if let Some(why) = &d.debug.fallback {
                                 fallbacks.fetch_add(1, Relaxed);
                                 *reasons.lock().unwrap().entry(why.clone()).or_default() += 1;
@@ -316,6 +330,9 @@ pub fn match_cmd(args: &[String]) {
         f as f64 / d.max(1) as f64 * 100.0,
         t0.elapsed().as_secs_f64()
     ));
+    if live {
+        log(format!("live: {} decisions solved live, {} live solves failed (played from the table)", live_decisions.into_inner(), live_errors.into_inner()));
+    }
     for (why, k) in reasons.into_inner().unwrap() {
         log(format!("  fallback: {why}: {k}"));
     }

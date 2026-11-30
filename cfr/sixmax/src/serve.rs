@@ -52,6 +52,9 @@ struct ActRequest {
     /// The hand's betting actions so far (the app's HandAction records; extra
     /// fields are ignored).
     actions: Vec<ReqAction>,
+    /// The human's seat (live solving plays only against the human).
+    #[serde(default)]
+    human_seat: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -106,7 +109,10 @@ fn to_view(r: &ActRequest) -> Result<View, String> {
             Ok(HistAction { seat: a.seat, kind, to: a.to })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    Ok(View { bot: r.bot, button: r.button, stacks: r.stacks, hole, board, actions, seed: fnv1a(&r.hand_id) })
+    if r.human_seat.is_some_and(|h| h >= SEATS) {
+        return Err("bad human seat".into());
+    }
+    Ok(View { bot: r.bot, button: r.button, stacks: r.stacks, hole, board, actions, seed: fnv1a(&r.hand_id), human: r.human_seat })
 }
 
 type Err = (StatusCode, Json<Value>);
@@ -216,6 +222,7 @@ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
         "buckets": e.abs.buckets(),
         "sixMax": depths(&e.six),
         "headsUp": depths(&e.hu),
+        "live": { "on": e.live, "turnIterations": e.live_cfg.turn_iters, "riverIterations": e.live_cfg.river_iters, "gpu": sixmax_cfr::live::gpu::available() },
     }))
 }
 
@@ -225,7 +232,10 @@ pub fn serve_cmd(args: &[String]) {
     let web = flag(args, "--web").map(Into::into).unwrap_or_else(|| sixmax_home().join("web"));
     let abs_dir = sixmax_home().join("data").join(flag(args, "--abs").unwrap_or("g200".into()));
     let t0 = Instant::now();
-    let engine = Engine::load(&abs_dir, &sixmax_home().join("strategies").join(&run)).expect("load engine");
+    let mut engine = Engine::load(&abs_dir, &sixmax_home().join("strategies").join(&run)).expect("load engine");
+    // Turn and river decisions in two-player pots against the human are
+    // solved live (`sixmax_cfr::live`).
+    engine.live = true;
     log(format!(
         "loaded run {run} in {:.1}s: 6-max depths {:?}bb, heads-up depths {:?}bb",
         t0.elapsed().as_secs_f64(),
