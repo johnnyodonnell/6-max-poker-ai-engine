@@ -66,7 +66,7 @@ cfr/box.sh cargo test --release             # parity, tree, solver and toy-game 
 # 1. card groups: 169 preflop classes, 200 groups per street after (2.6 min)
 cfr/box_bg.sh abs-g200 ./target/release/sixmax abstraction --name g200 --buckets 169,200,200,200
 cfr/box.sh ./target/release/sixmax abscheck --name g200
-# 2. train every table size and depth of a run (about 6-7 days)
+# 2. train every table size and depth of a run (v1: 5.7 days)
 cfr/box_bg.sh train-v1 ./train_all.sh v1 g200
 cfr/box.sh tail -n 3 '$SIXMAX_HOME/logs/train-v1.log'
 # 3. check it
@@ -122,7 +122,12 @@ External-sampling MCCFR (`mccfr.rs`), with Pluribus's recipe:
   Pluribus-style snapshot averaging by 1.2 bb/100 in a 25bb test.
 - Each depth gets about 6,000 regret updates per entry, the heads-up v1c
   level: a short warm-up measures the updates per traversal, which sets the
-  number of iterations.
+  number of iterations. The budget counts the work of an unpruned
+  iteration, so once pruning starts a depth does far fewer updates than
+  that (100bb: about 1,800 per entry, most of the skipped ones behind
+  actions the strategy had already ruled out). The warm-up's uniform play
+  undercounts the work per traversal (100bb: 88.9 against 113 in the
+  run), so `sixmax retarget` can shorten a checkpointed run before 20%.
 - Checkpoints every 2 hours (zstd), resumable; `train_all.sh` skips depths
   already exported.
 
@@ -147,4 +152,87 @@ External-sampling MCCFR (`mccfr.rs`), with Pluribus's recipe:
 
 ## Results
 
-Filled in when the v1 run finishes.
+### v1 (trained 2026-11-24 to 2026-11-30)
+
+`g200` card groups, menu v1, 20 threads; one depth at a time, 136.5 hours
+of 6-max training in all. Pruning sped iterations up far more than in
+heads-up: at 100bb from about 200k/s to about 1.4M/s (updates per
+traversal fell from about 113 to 14), against the 2.3x assumed.
+
+| 6-max | Entries | Iterations | Hours |
+|---|---|---|---|
+| 100bb | 16.35B | 142.2B (retargeted from 184.0B at 1%) | 61.5 |
+| 70bb | 9.84B | 106.4B | 41.6 |
+| 50bb | 5.16B | 65.0B | 19.6 |
+| 35bb | 2.35B | 34.8B | 8.1 |
+| 25bb | 1.36B | 25.7B | 4.4 |
+| 12bb | 0.30B | 9.6B | 1.0 |
+| 6bb | 0.06B | 4.6B | 0.3 |
+
+The heads-up ladder (30.5M entries in all) took 28 minutes, from 44M
+iterations at 6bb to 346M at 100bb.
+
+**Scripted tables** (`sixmax eval`, the abstract game, 2M deals with the
+strategy in each seat in turn; bb/100, all ± 0.1 to 5.5):
+
+| | random | station | maniac | min-raiser | shover | nit |
+|---|---|---|---|---|---|---|
+| 6-max 100bb | +247 | +613 | +334 | +243 | +397 | +27 |
+| 70bb | +178 | +425 | +234 | +235 | +252 | +26 |
+| 50bb | +127 | +304 | +129 | +133 | +190 | +19 |
+| 35bb | +93 | +226 | +125 | +92 | +117 | +16 |
+| 25bb | +68 | +148 | +72 | +74 | +72 | +16 |
+| 12bb | +32 | +68 | +33 | +28 | +22 | +19 |
+| 6bb | +26 | +26 | +21 | +21 | +15 | +22 |
+| heads-up 100bb | +185 | +162 | +225 | +380 | +153 | +54 |
+| 70bb | +151 | +173 | +154 | +282 | +108 | +52 |
+| 50bb | +127 | +175 | +118 | +228 | +75 | +53 |
+| 35bb | +103 | +162 | +114 | +167 | +55 | +52 |
+| 25bb | +82 | +136 | +92 | +133 | +34 | +59 |
+| 12bb | +54 | +85 | +39 | +55 | +17 | +53 |
+| 6bb | +42 | +31 | +12 | +16 | +12 | +41 |
+
+**Against the 8-minute dev strategies** (same harness, one seat against
+five): +1.7 ± 0.2 bb/100 at 25bb (176x the iterations), +0.6 ± 0.1 at 12bb.
+At short stacks most of the strategy is learned early.
+
+**The play-time engine under the real rules** (`sixmax match`, 100,000
+hands each; every decision legal):
+
+| Opponents | 100bb stacks | Random stacks (6-150bb, some seats out) |
+|---|---|---|
+| random | +423 ± 42 bb/100, fallback 2.1% | +217 ± 23, fallback 4.9% |
+| station | +594 ± 68, fallback 0% | +373 ± 31, fallback 0% |
+| maniac | +188 ± 48, fallback 0% | +80 ± 24, fallback 1.7% |
+| itself | | -1.5 ± 4.8, fallback 0.03% |
+
+Fallbacks are hands the abstract game had already ended (random bots'
+moves the tree maps to a fold or an all-in); in self-play they almost never
+happen.
+
+**Opening ranges** (`sixmax probe`, raise % first in, by combos):
+
+| 6-max | UTG | BTN | SB |
+|---|---|---|---|
+| 100bb | 15.1 | 42.7 | 32.1 |
+| 70bb | 13.1 | 41.3 | 26.9 |
+| 50bb | 16.9 | 41.2 | 30.6 |
+| 35bb | 19.2 | 38.0 | 40.1 |
+| 25bb | 18.2 | 32.5 | 37.9 |
+| 12bb | 10.4 | 26.7 | 48.8 |
+| 6bb | 21.7 | 35.6 | 61.7 |
+
+Things to know about how it plays:
+
+- **Limping.** Outside the small blind the bots sometimes limp strong hands
+  (100bb UTG: 3.2% of hands, e.g. KK 15%, TT 31%, KQs 45% of the time,
+  against 15% raised); the final current strategy agrees, and limp and raise
+  are worth almost exactly the same there. At 12bb it's a deliberate trap:
+  AA limps 96-97% first in (raising it sits at the regret floor), and
+  re-raises when someone raises behind. Players behind do attack limps
+  (12bb MP: QQ raises 97%, 99 shoves 86%). Pluribus found limping
+  unprofitable outside the small blind; here the abstract game doesn't
+  punish it.
+- **Small re-raises.** The preflop menu has one 3-bet size (pot), so a
+  real min 3-bet (say 4bb against a 2.5bb open) is read as a pot-size one
+  and the bots fold too often to it.
