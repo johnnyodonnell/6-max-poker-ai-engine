@@ -44,6 +44,7 @@ train_all.sh      train every table size and depth of a run, one after another
 restart_on_export.sh   restart the engine service whenever a depth is exported
 serve.sh, pm2.config.cjs   the engine service under pm2 (port 8791)
 deploy_web.sh     build the web app and copy it to the box
+release_save.sh, release_restore.sh   save a trained run to a GitHub Release, restore it
 ```
 
 ## The box
@@ -236,3 +237,68 @@ Things to know about how it plays:
 - **Small re-raises.** The preflop menu has one 3-bet size (pot), so a
   real min 3-bet (say 4bb against a 2.5bb open) is read as a pot-size one
   and the bots fold too often to it.
+
+## Saved runs
+
+Trained runs are too big for git, so each one is saved to a GitHub Release
+tagged `strategy-RUN`, created at the commit whose code reads its files.
+
+| Release | Run | Card groups | Notes |
+|---|---|---|---|
+| [`strategy-v1`](https://github.com/johnnyodonnell/6-max-poker-ai-engine/releases/tag/strategy-v1) | v1 | g200: 169/200/200/200 | served since 2026-11-30; checkpoints only on the box |
+
+### What a release holds
+
+| Asset | Restores to | Size (v1) | Needed for |
+|---|---|---|---|
+| `abstraction-ABS.tar.zst` | `data/ABS/` | 0.68 GB (7.7 GB unpacked) | serving: maps cards to card groups |
+| `strategy-RUN.tar.zst` | `strategies/RUN/` | 1.99 GB (35.5 GB unpacked) | serving: every table size and depth |
+| `checkpoint-RUN-DEPTH.ckpt.partNN` | `runs/RUN/DEPTH/solver.ckpt` | 15.4 GB, not saved | only to resume training a depth |
+| `SHA256SUMS` | | | checksums of every original file |
+| `release.env` | | | the run and card-group names, for the restore script |
+
+A file over GitHub's 2 GiB asset limit goes up as `NAME.partNN` pieces,
+which the restore script joins. The card groups must be saved with the
+strategy: the strategy is indexed by them, and rebuilding them
+(multithreaded k-means) isn't guaranteed to come out identical.
+
+### Restoring
+
+`release_restore.sh` downloads with `gh` (logged in), unpacks with `zstd`,
+and verifies every file against `SHA256SUMS`. It never overwrites an
+existing run or card-group directory. v1 needs about 46 GB free.
+
+```sh
+# on the box (into $SIXMAX_HOME); add --checkpoints for a release that has them
+cfr/box.sh ./release_restore.sh strategy-v1
+cfr/box.sh 'echo v1 > $SIXMAX_HOME/current_run && pm2 restart sixmax-engine'
+```
+
+On a fresh box (with Rust, Node + pm2, `gh` logged in, and `zstd`), first
+put the code in place and build it, then restore, start the service once and
+deploy the app:
+
+```sh
+cfr/sync_to_box.sh
+cfr/box.sh cargo build --release -p sixmax
+cfr/box.sh ./release_restore.sh strategy-v1
+cfr/box.sh 'echo v1 > $SIXMAX_HOME/current_run && pm2 start pm2.config.cjs && pm2 save'
+cfr/deploy_web.sh
+```
+
+The script also works on any other machine with `gh` and `zstd`, with
+`SIXMAX_HOME` pointing at where the files should go. If the file formats
+change in later code, build the release's commit to read them.
+
+### Saving a new run
+
+```sh
+# on the box: RUN, its card groups, and the (pushed) commit whose code reads them
+cfr/box_bg.sh release-v1 ./release_save.sh v1 g200 <commit-sha> --no-checkpoints
+cfr/box.sh tail -f '$SIXMAX_HOME/logs/release-v1.log'
+```
+
+The card groups and strategy go up first, then, unless `--no-checkpoints`,
+each depth's checkpoint (already zstd-compressed, so only split). v1's
+checkpoints stay on the box: they only matter for training a depth further.
+Add the release to the table above.
