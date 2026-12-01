@@ -217,7 +217,11 @@ pub fn releasetest_cmd(args: &[String]) {
     let every = Duration::from_secs(num(args, "--progress-min", 10u64) * 60);
     let opp_spec = flag(args, "--opp");
     let opp_bot = flag(args, "--opp-bot");
-    let me = load_engine(args);
+    let mut me = load_engine(args);
+    // --table-only: seats 1-5 play the table alone, a control for the
+    // chips-only runs against scripted bots.
+    let table_only = args.iter().any(|a| a == "--table-only");
+    me.live = !table_only;
     // Seat 0: the same table (no second load), another run, or a bot.
     let other: Option<Engine> = match &opp_spec {
         Some(spec) if spec != &run => {
@@ -247,9 +251,13 @@ pub fn releasetest_cmd(args: &[String]) {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let _ = writeln!(logf, "[{}] {msg}", chrono_like(t));
     };
+    let mode = if table_only {
+        "the table alone (no live solving)".to_string()
+    } else {
+        format!("live solving (turn {} iterations, river {})", me.live_cfg.turn_iters, me.live_cfg.river_iters)
+    };
     say(format!(
-        "release test {tag}: {run} with live solving (turn {} iterations, river {}) in seats 1-5 against {you_name} in seat 0, {hands} hands of freeze-out matches, seed {seed}, {nthreads} threads",
-        me.live_cfg.turn_iters, me.live_cfg.river_iters
+        "release test {tag}: {run} with {mode} in seats 1-5 against {you_name} in seat 0, {hands} hands of freeze-out matches, seed {seed}, {nthreads} threads"
     ));
 
     let next = AtomicU64::new(0);
@@ -257,7 +265,7 @@ pub fn releasetest_cmd(args: &[String]) {
     let recs: Mutex<Vec<Rec>> = Mutex::new(Vec::with_capacity(hands as usize));
     let live_n = AtomicU64::new(0);
     let t0 = Instant::now();
-    let scoring = matches!(you, You::Table(_));
+    let scoring = matches!(you, You::Table(_)) && !table_only;
     let summary = |recs: &[Rec]| -> String {
         let (sm, sc, n) = bb100(recs.iter().map(|r| r.adv.g));
         let (cm, cc, _) = bb100(recs.iter().map(|r| -r.chips));
@@ -374,7 +382,9 @@ pub fn releasetest_cmd(args: &[String]) {
     // The release bar: the same table in seat 0 (live + table against the
     // table alone). Other opponents are reported, not judged.
     let release = opp_bot.is_none() && opp_spec.as_deref().is_none_or(|o| o == run);
-    let verdict = if !scoring {
+    let verdict = if table_only {
+        "no verdict (control: seats 1-5 play the table alone)".to_string()
+    } else if !scoring {
         "no verdict (seat 0 is a scripted bot: chips only)".to_string()
     } else if !release {
         "no verdict (report only: seat 0 isn't the bots' own table)".to_string()

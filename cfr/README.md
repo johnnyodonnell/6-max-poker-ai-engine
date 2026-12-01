@@ -244,6 +244,89 @@ Things to know about how it plays:
   real min 3-bet (say 4bb against a 2.5bb open) is read as a pot-size one
   and the bots fold too often to it.
 
+## Live solving
+
+Turn and river decisions in a pot that's down to a bot and the human are
+solved at play time instead of looked up in the table; that includes the
+endgame with one bot left. The app sends the human's seat with each request
+(`humanSeat`). Everything else stays on the table: preflop and the flop, pots
+between bots, pots of three or more, and side pots. A solve that fails falls
+back to the table, and the decision log says why.
+
+- **The game solved:** the rest of the hand from the start of the current
+  street, with the real board, stacks and pot, all 1,326 hands for each
+  player, and the folded players' chips as dead money in the pot. A real bet
+  that isn't on the menu is added to the tree. Menus (`LiveMenu`): river
+  bets of 25/50/75/100/150% of the pot and pot raises, three a street; turn
+  bets of 33% and 75% and pot raises, two a street, with river bets of 50% and
+  100% inside the turn solve. All-in is always offered.
+- **Solver** (`live/`, from the heads-up engine): full-width vectorized DCFR
+  (α 1.5, β 0, γ 2). Turn solves run 150 iterations, walking their river
+  subtrees on the GPU (`cuda/river.cu`, bit-identical to the CPU); river
+  solves run 400 on the CPU. About 0.8 s on the turn and 0.5 s on the river
+  at 100bb and 200bb (`sixmax livebench`). The app shows a thinking bar
+  meanwhile.
+- **Ranges:** each player's hands start out weighted by the table: the
+  product, over their actions this hand, of the table's probability of the
+  action they took (`Engine::table_ranges`). That's exact for the bot; for
+  the human it's the hands the table would hold on their line. Nothing
+  carries over from earlier hands. If no hand fits the human's line, every
+  hand counts. On the river after a live turn, both ranges come from the turn
+  solve's strategies.
+- **Unsafe:** the solve takes the guessed ranges as given (no safe
+  re-solving), with no hedges.
+- Solves are cached per hand, keyed on the stacks, button, seats, board and
+  actions, and are deterministic.
+
+Checks: `cargo test --release -p sixmax_cfr live` covers payoffs with dead
+money against brute force, river and turn solves converging (deterministic;
+on the river within 3% of the pot, 10% in 4-chip pots), off-menu bets, the GPU matching
+the CPU exactly, and turn best responses against an independent walk through
+the rules engine. `tests/live_engine.rs` checks that range weights equal the
+table's probabilities multiplied along the replayed hand, and that multiway,
+bot-vs-bot and side-pot decisions stay on the table.
+
+### Release test (2026-11-30 to 2026-12-01)
+
+`sixmax releasetest` plays freeze-out matches as in the app: six seats at
+100bb, blinds 1/2, a new match when seat 0 busts or one player holds every
+chip. Seat 0 plays the table alone in the human's place; seats 1-5 solve
+live against it. Each live decision is scored by its advantage over the
+table, Σ (σ_live(a) − σ_table(a))·Q(a), where Q(a) is the exact value of
+action a with both tables playing on (every river card, dead money and odd
+chips; `score.rs`), averaged over seat 0's exact table range. Q agrees with an
+independent walk through the rules engine's payouts to 6e-14 (805 values,
+`tests/score_check.rs`), and a deliberately weak setting (1 iteration) scores
+−94.7 ± 5.5 bb/100 against −107.7 ± 15.7 in chips. Seat 0's chips are the
+cross-check.
+
+The bar, fixed in advance: the score's 95% interval above zero, over a number
+of hands fixed from a 20,000-hand calibration run (+7.5 ± 6.6, not counted)
+to fit about a day.
+
+| 400,000 hands, seed 2026, 20 hours | bb/100 (95%) |
+|---|---|
+| Score: live − table | **+9.51 ± 1.64** |
+| The same, on seat 0's real hand | +8.10 ± 2.47 |
+| Chips: what seat 0 lost | +6.22 ± 3.87 |
+
+That's 191,577 live decisions (about one hand in two), with no errors; 27
+had no exact range for seat 0 and were scored on its real hand. The score
+held between +8 and +9.5 from the third hour on. **Passed:** live solving
+ships, with no switch to turn it off.
+
+```sh
+cfr/box.sh ./target/release/sixmax livebench --run v1 --street turn --stack 200
+cfr/box_bg.sh release-v1 ./target/release/sixmax releasetest --run v1 --hands 400000 --seed 2026 --tag release-v1
+cfr/box.sh tail -n 3 '$SIXMAX_HOME/logs/release-test.log'     # a progress line every 10 minutes
+```
+
+`releasetest` also takes `--opp RUN[@SCALE]` (another table in seat 0,
+scored; `@0.6` scales its bets after the flop) and `--opp-bot random|station|maniac` (chips
+only, with `--table-only` for a control without live solving). `sixmax lbr`
+puts a local best response in seat 0 and plays each deal against table-only
+and live bots.
+
 ## Saved runs
 
 Trained runs are too big for git, so each one is saved to a GitHub Release
