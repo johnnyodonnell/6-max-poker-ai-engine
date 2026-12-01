@@ -1,9 +1,44 @@
+import { useLayoutEffect, useRef } from "react";
 import { dollars } from "../money";
 import type { Player as PlayerType, Phase } from "../types";
 import Card from "./Card";
 import { SEAT_POS, at } from "./layout";
-import type { Thinking } from "../hooks/useGameState";
+import { THINK_DONE_MS, type Thinking } from "../hooks/useGameState";
 import "./PlayerSeat.css";
+
+// The drain's keyframes (PlayerSeat.css) put the expected solve time at 10%
+// of the animation, so the animation runs 10 times that.
+const THINK_SPAN = 10;
+
+// The thinking bar: drains while the box solves this seat's move, slowing
+// down so it never runs out first, then runs out quickly once the move is in.
+function ThinkBar({ thinking, name }: { thinking: Thinking; name: string }) {
+  const fill = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = fill.current;
+    if (!thinking.done || !el) return;
+    // Freeze the drain where it is and run out from there (scaleX to scaleX:
+    // from a matrix, the browser can't interpolate to a zero scale and jumps).
+    for (const a of el.getAnimations()) a.pause();
+    const m = getComputedStyle(el).transform;
+    const from = m && m !== "none" ? new DOMMatrixReadOnly(m).a : 1;
+    el.animate([{ transform: `scaleX(${from})` }, { transform: "scaleX(0)" }], {
+      duration: THINK_DONE_MS,
+      easing: "ease-in",
+      fill: "forwards",
+    });
+  }, [thinking.id, thinking.done]);
+  return (
+    <div className="seat-think" role="progressbar" aria-label={`${name} is thinking`}>
+      <div
+        ref={fill}
+        key={thinking.id}
+        className="seat-think-fill"
+        style={{ animationDuration: `${thinking.ms * THINK_SPAN}ms` }}
+      />
+    </div>
+  );
+}
 
 const ACTION_LABELS: Record<NonNullable<PlayerType["lastAction"]>, string> = {
   fold: "Fold",
@@ -103,15 +138,7 @@ export default function PlayerSeat({
         <div className="seat-name">{player.name}</div>
         <div className="seat-stack">{dollars(player.chips)}</div>
       </div>
-      {thinking && (
-        <div className="seat-think" role="progressbar" aria-label={`${player.name} is thinking`}>
-          <div
-            key={thinking.id}
-            className="seat-think-fill"
-            style={{ animationDuration: `${thinking.ms}ms` }}
-          />
-        </div>
-      )}
+      {thinking && <ThinkBar thinking={thinking} name={player.name} />}
       {label && <div className={`seat-label label-${label.kind}`}>{label.text}</div>}
     </div>
   );

@@ -24,24 +24,32 @@ class AdvanceError extends Error {
   }
 }
 
-// The bot's decision being solved live on the box: its seat, how long the
-// thinking bar runs (ms) and an id per decision (restarts the bar).
+// The bot's decision being solved live on the box: its seat, the solve's
+// expected time (ms, paces the thinking bar), an id per decision (restarts
+// the bar), and `done` once the move is in (the bar runs out, then the move
+// shows).
 export interface Thinking {
   seat: number;
   ms: number;
   id: number;
+  done?: boolean;
 }
+
+// How long the thinking bar takes to run out once the move is in.
+export const THINK_DONE_MS = 150;
 
 // Run the engine forward until a human decision is required or the hand/match
 // ends. Bots' moves are awaited (they come from the engine service), but there
 // is no artificial pacing: the table updates once, when the run-out is done,
 // except before a decision the box solves live, when `onThink` gets the state
-// (so the table shows a newly dealt card while the bot thinks) and null once
-// the bot has moved. Bounded by a generous step cap purely as a runaway-loop
-// backstop.
+// (so the table shows a newly dealt card while the bot thinks), then
+// `onThought` lets the thinking bar run out once the move is in, and
+// `onThink` gets null. Bounded by a generous step cap purely as a
+// runaway-loop backstop.
 async function advance(
   state: EngineState,
   onThink: (s: EngineState | null) => void,
+  onThought: () => Promise<void>,
 ): Promise<EngineState> {
   let s = state;
   for (let step = 0; step < 10000; step++) {
@@ -58,9 +66,12 @@ async function advance(
         try {
           action = await bestMove(s);
         } catch (err) {
-          throw new AdvanceError(err instanceof Error ? err.message : String(err), s);
-        } finally {
           if (live) onThink(null);
+          throw new AdvanceError(err instanceof Error ? err.message : String(err), s);
+        }
+        if (live) {
+          await onThought();
+          onThink(null);
         }
         s = applyAction(s, action);
         continue;
@@ -114,8 +125,13 @@ export function useGameState(): {
         if (s !== engineRef.current) set(s);
         setThinking({ seat: s.toAct, ms: thinkingMs(s), id: ++thinkId.current });
       };
+      const onThought = async () => {
+        if (generation.current !== my) return;
+        setThinking((t) => (t ? { ...t, done: true } : t));
+        await new Promise((resolve) => setTimeout(resolve, THINK_DONE_MS));
+      };
       try {
-        const end = await advance(start, onThink);
+        const end = await advance(start, onThink, onThought);
         if (generation.current !== my) return;
         set(end);
         logHand(end);

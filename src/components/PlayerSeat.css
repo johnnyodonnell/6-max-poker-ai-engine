@@ -156,9 +156,10 @@
 }
 
 /* Thinking bar: under the plate while this seat's move is solved live on the
-   box (as in the heads-up app). It starts full and empties right to left
-   over the expected time (the fill's duration is set inline), then stays
-   empty until the move. */
+   box (as in the heads-up app). It starts full and drains right to left to a
+   quarter at the expected time (10% of the fill's duration, set inline),
+   then slows down so it never runs out before the move; once the move is in
+   it runs out quickly (PlayerSeat's ThinkBar). */
 .seat-think {
   position: absolute;
   z-index: 2;
@@ -186,11 +187,25 @@
   animation-fill-mode: forwards;
 }
 
+/* A quarter left at the expected time T (10%), then about T/4 divided by the
+   time so far: an eighth at 2T, a twentieth at 5T, a fortieth from 10T on. */
 @keyframes seat-think-drain {
-  from {
+  0% {
     transform: scaleX(1);
   }
-  to {
-    transform: scaleX(0);
+  10% {
+    transform: scaleX(0.25);
+  }
+  20% {
+    transform: scaleX(0.125);
+  }
+  30% {
+    transform: scaleX(0.083);
+  }
+  50% {
+    transform: scaleX(0.05);
+  }
+  100% {
+    transform: scaleX(0.025);
   }
 }

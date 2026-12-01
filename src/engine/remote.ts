@@ -103,13 +103,16 @@ function humanSeat(state: EngineState): number | undefined {
   return i >= 0 ? i : undefined;
 }
 
-// How long the bot's thinking bar runs for the decision in `state`: about
-// twice the box's typical time for a live solve (measured 2026-11-30 on v1:
-// a turn decision ~0.8 s, a river decision ~0.5 s, on the GPU), and 0 (no
-// bar) for a table lookup (~10 ms). The box solves a decision live when it
-// is on the turn or river and the bot and the human have been the only two
-// players in the hand since the street began (cfr/sixmax_cfr/src/live,
-// `eligible`): a fold this street means a third player was in.
+// The expected time of the decision in `state`, which paces the bot's
+// thinking bar (a quarter left at this time; it slows down after that and
+// runs out when the move comes in): about 1.5 times the idle box's typical
+// live solve (measured 2026-11-30 on v1: a turn decision ~0.8 s, a river
+// decision ~0.5 s, on the GPU; ~2.3 s on the turn while long tests share the
+// box), and 0 (no bar) for a table lookup (~10 ms). The box solves a
+// decision live when it is on the turn or river and the bot and the human
+// have been the only two players in the hand since the street began
+// (cfr/sixmax_cfr/src/live, `eligible`): a fold this street means a third
+// player was in.
 export function thinkingMs(state: EngineState): number {
   if (state.street !== "turn" && state.street !== "river") return 0;
   const bot = state.players[state.toAct];
@@ -117,7 +120,7 @@ export function thinkingMs(state: EngineState): number {
   const inHand = state.players.filter((p) => p.status === "active" || p.status === "allin");
   if (inHand.length !== 2 || !inHand.some((p) => p.isHuman)) return 0;
   if (state.actions.some((a) => a.street === state.street && a.type === "fold")) return 0;
-  return state.street === "turn" ? 2000 : 1200;
+  return state.street === "turn" ? 1200 : 800;
 }
 
 export async function bestMove(state: EngineState): Promise<Action> {
