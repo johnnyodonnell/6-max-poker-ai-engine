@@ -10,7 +10,7 @@
 //!   train / export / retarget   (see train.rs)
 //!   eval / probe / match   (see play.rs)
 //!   serve                  (see serve.rs)
-//!   livebench / releasetest   (see live.rs)
+//!   livebench / releasetest / lbr   (see live.rs)
 
 mod live;
 mod play;
@@ -97,8 +97,9 @@ fn main() {
         Some("serve") => serve::serve_cmd(&args),
         Some("livebench") => live::livebench_cmd(&args),
         Some("releasetest") => live::releasetest_cmd(&args),
+        Some("lbr") => live::lbr_cmd(&args),
         other => {
-            eprintln!("unknown subcommand {other:?}; expected: abstraction | abscheck | tree | train | export | retarget | eval | probe | match | serve | livebench | releasetest");
+            eprintln!("unknown subcommand {other:?}; expected: abstraction | abscheck | tree | train | export | retarget | eval | probe | match | serve | livebench | releasetest | lbr");
             std::process::exit(2);
         }
     }

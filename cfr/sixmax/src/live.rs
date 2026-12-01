@@ -20,6 +20,13 @@
 //!       --progress-min minutes; every hand is saved to
 //!       $SIXMAX_HOME/evals/release/TAG.tsv.
 //!
+//!   lbr --run RUN --deals N [--seed 5] [--streets 234] [--stack 200]
+//!       [--model-seeds 8] [--tag NAME] [live flags]
+//!       local best response in seat 0 against the bots in seats 1-5, on
+//!       the same deals against the table alone and against live solving:
+//!       each result and the paired difference, chips and range-scored
+//!       (`sixmax_cfr::lbr`); every deal to $SIXMAX_HOME/evals/lbr/TAG.tsv.
+//!
 //! Live flags (every live command): --turn-iters N, --river-iters N,
 //! --gpu on|off, --gpu-slots N.
 
@@ -364,8 +371,13 @@ pub fn releasetest_cmd(args: &[String]) {
     }
     drop(f);
     let (sm, sci, _) = bb100(r.iter().map(|x| x.adv.g));
+    // The release bar: the same table in seat 0 (live + table against the
+    // table alone). Other opponents are reported, not judged.
+    let release = opp_bot.is_none() && opp_spec.as_deref().is_none_or(|o| o == run);
     let verdict = if !scoring {
         "no verdict (seat 0 is a scripted bot: chips only)".to_string()
+    } else if !release {
+        "no verdict (report only: seat 0 isn't the bots' own table)".to_string()
     } else if sm - sci > 0.0 {
         "PASS: live solving + table beats the table alone (95% interval above zero)".to_string()
     } else {
@@ -382,4 +394,111 @@ fn chrono_like(t: u64) -> String {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         _ => t.to_string(),
     }
+}
+
+pub fn lbr_cmd(args: &[String]) {
+    use rayon::prelude::*;
+    use sixmax_cfr::lbr::{deal, Lbr, LbrCfg};
+    let run = flag(args, "--run").expect("--run RUN");
+    let deals: usize = num(args, "--deals", 1000usize);
+    let seed: u64 = num(args, "--seed", 5);
+    let stack: i32 = num(args, "--stack", 200);
+    let mut cfg = LbrCfg::default();
+    if let Some(st) = flag(args, "--streets") {
+        // "234" = flop, turn and river; "none" = LBR never plays (seat 0 is
+        // then the table: the sanity check).
+        let mut on = [false; 4];
+        if st != "none" {
+            for ch in st.chars() {
+                let i = ch.to_digit(10).filter(|i| (1..=4).contains(i)).unwrap_or_else(|| panic!("--streets like 234 or none, not {st}"));
+                on[i as usize - 1] = true;
+            }
+        }
+        cfg.streets = on;
+    }
+    cfg.model_seeds = num(args, "--model-seeds", cfg.model_seeds);
+    let e = load_engine(args);
+    let tag = flag(args, "--tag").unwrap_or(format!("{run}-{deals}-{seed}"));
+    let t0 = Instant::now();
+    let done = AtomicU64::new(0);
+    log(format!("LBR against {run}: {deals} deals at {}bb, seed {seed}, LBR on streets {:?}, {} model draws", stack / 2, cfg.streets, cfg.model_seeds));
+    let table = Lbr { bot: &e, live: false, cfg: cfg.clone() };
+    let live = Lbr { bot: &e, live: true, cfg: cfg.clone() };
+    let rows: Vec<Result<_, String>> = (0..deals)
+        .into_par_iter()
+        .map(|d| {
+            let (deck, button, pseed) = deal(seed, d);
+            let a = table.play(&deck, button, stack, pseed).map_err(|err| format!("deal {d} (table): {err}"))?;
+            let b = live.play(&deck, button, stack, pseed).map_err(|err| format!("deal {d} (live): {err}"))?;
+            let k = done.fetch_add(1, Relaxed) + 1;
+            if k % (deals / 10).max(1) as u64 == 0 {
+                log(format!("  {k}/{deals} deals, {}", hms(t0.elapsed())));
+            }
+            Ok((a, b))
+        })
+        .collect();
+    let mut errors = Vec::new();
+    let mut ok = Vec::new();
+    for r in rows {
+        match r {
+            Ok(x) => ok.push(x),
+            Err(e) => errors.push(e),
+        }
+    }
+    let dir = sixmax_home().join("evals").join("lbr");
+    std::fs::create_dir_all(&dir).expect("evals dir");
+    let path = dir.join(format!("{tag}.tsv"));
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&path).expect("tsv"));
+    writeln!(f, "deal\ttable_chips\ttable_scored\tlive_chips\tlive_scored").unwrap();
+    for (i, ((a, _, _), (b, _, _))) in ok.iter().enumerate() {
+        writeln!(f, "{i}\t{}\t{}\t{}\t{}", a.chips, a.scored, b.chips, b.scored).unwrap();
+    }
+    drop(f);
+    let show = |name: &str, x: (f64, f64, usize)| format!("{name} {:+.1} ± {:.1}", x.0, x.1);
+    for (name, pick) in [("table alone", 0usize), ("live solving", 1)] {
+        let res = |k: usize| ok.iter().map(move |r| if k == 0 { r.0 .0 } else { r.1 .0 });
+        let chips = bb100(res(pick).map(|x| x.chips));
+        let scored = bb100(res(pick).map(|x| x.scored));
+        let misses: usize = ok.iter().map(|r| if pick == 0 { r.0 .2 } else { r.1 .2 }).sum();
+        log(format!("LBR against {name}: {} | {} bb/100 (LBR's side; {} hands; {misses} model misses)", show("range-scored", scored), show("chips", chips), chips.2));
+    }
+    let dsc = bb100(ok.iter().map(|r| r.1 .0.scored - r.0 .0.scored));
+    let dch = bb100(ok.iter().map(|r| r.1 .0.chips - r.0 .0.chips));
+    log(format!("live - table, same deals (LBR's side, negative = harder to exploit): {} | {} bb/100", show("range-scored", dsc), show("chips", dch)));
+    // What LBR did, by street.
+    for (name, pick) in [("table alone", 0usize), ("live solving", 1)] {
+        let mut by: std::collections::BTreeMap<(usize, String), (usize, usize, usize)> = Default::default();
+        for r in &ok {
+            let picks = if pick == 0 { &r.0 .1 } else { &r.1 .1 };
+            for p in picks {
+                let e = by.entry((p.street, p.label.clone())).or_default();
+                e.0 += 1;
+                if let Some(f) = p.folded {
+                    e.1 += 1;
+                    e.2 += f as usize;
+                }
+            }
+        }
+        for st in 1..4 {
+            let total: usize = by.iter().filter(|(k, _)| k.0 == st).map(|(_, v)| v.0).sum();
+            if total == 0 {
+                continue;
+            }
+            let mut items: Vec<_> = by.iter().filter(|(k, _)| k.0 == st).collect();
+            items.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+            let txt: Vec<String> = items
+                .iter()
+                .take(6)
+                .map(|((_, l), (n, m, f))| {
+                    let fold = if *m > 0 { format!(" (bot folds {:.0}%)", *f as f64 / *m as f64 * 100.0) } else { String::new() };
+                    format!("{l} {:.0}%{fold}", *n as f64 / total as f64 * 100.0)
+                })
+                .collect();
+            log(format!("  {name}, {}: {} decisions: {}", ["preflop", "flop", "turn", "river"][st], total, txt.join(", ")));
+        }
+    }
+    for e in errors.iter().take(10) {
+        log(format!("  error: {e}"));
+    }
+    log(format!("{} deals in {} ({} errors); per deal: {}", ok.len(), hms(t0.elapsed()), errors.len(), path.display()));
 }

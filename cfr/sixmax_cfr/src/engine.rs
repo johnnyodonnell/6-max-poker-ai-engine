@@ -566,12 +566,17 @@ impl Engine {
         }
     }
 
-    /// The bot's decision: solved live when it qualifies (`crate::live`),
-    /// otherwise from the table.
+    /// The bot's decision: solved live when it qualifies (`crate::live`)
+    /// and `self.live` is on, otherwise from the table.
     pub fn decide(&self, v: &View, rng: &mut SmallRng) -> Result<Decision, String> {
+        self.decide_mode(v, rng, self.live)
+    }
+
+    /// `decide` with live solving on or off.
+    pub fn decide_mode(&self, v: &View, rng: &mut SmallRng, live: bool) -> Result<Decision, String> {
         let s = replay(v)?;
         let mut live_error = None;
-        if self.live {
+        if live {
             if let Some(seats) = crate::live::eligible(v, &s) {
                 match crate::live::decide(self, v, &s, seats, rng) {
                     Ok(d) => return Ok(d),

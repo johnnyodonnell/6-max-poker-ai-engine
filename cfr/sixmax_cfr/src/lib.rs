@@ -14,3 +14,4 @@ pub mod eval;
 pub mod engine;
 pub mod live;
 pub mod score;
+pub mod lbr;
