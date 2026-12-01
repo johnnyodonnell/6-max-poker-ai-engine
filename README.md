@@ -6,7 +6,9 @@ bottom seat; the other five are bots.
 
 The bots play a **CFR strategy**: a precomputed counterfactual-regret-
 minimization blueprint for 6-max no-limit, trained and served by the
-`asus-nvidia` box (see [cfr/README.md](cfr/README.md)). The browser asks the
+`asus-nvidia` box (see [cfr/README.md](cfr/README.md)), and on the turn and
+river of a pot that's just you and one bot, the bot solves the rest of the hand
+live instead of looking its move up. The browser asks the
 engine for each bot move (`engine/remote.ts` → `POST /api/act`); there is no
 fallback, so if the engine can't be reached the table says so and offers a
 retry. The original random bot (`engine/random.ts`) stays in the code but
@@ -21,7 +23,8 @@ modelled on the CoinPoker 6-max client: a dark room, an oval green felt, name
 and stack plates with action labels, card backs for the bots, chips in front of
 each bettor, a pot label above the board, and action buttons at the bottom
 right. Click **Deal** to start each hand; bots and street run-outs resolve
-without artificial delay.
+without artificial delay, except that a bot solving its move live shows a
+thinking bar under its plate (about a second on the turn, half on the river).
 
 - **Bet sizing** with chips: a row of $1/$5/$25/$100 chips that add to the bet
   over a row that take chips off. The bet starts at the minimum raise; the first
@@ -30,11 +33,8 @@ without artificial delay.
   in place, greyed out.
 - **Stacks survive a refresh**: the match (stacks, button, hand count) is saved
   in the browser between hands; a hand in progress is dealt again.
-- **Debug view** (top-left toggle, remembered): every bot's hole cards face up,
-  folded ones dimmed in place, and a sidebar with each bot decision this hand —
-  the strategy it used (table size, stack depth), its hand group, the options
-  with the chance of each, and the pick. The table
-  shrinks to make room for it.
+- **Show cards** (top-left toggle, remembered): every bot's hole cards face up,
+  folded ones dimmed in place.
 
 ## Playing
 
@@ -96,9 +96,9 @@ src/
     layout.ts           stage size and every seat/bet/dealer/pot position
     GameTable           scaled stage; composes everything below
     PokerTable          rail + felt
-    PlayerSeat          plate, hole cards, action label
+    PlayerSeat          plate, hole cards, action label, thinking bar
     ActionPanel         chip bet sizing + action buttons
-    DebugPanel          the debug toggle and the bots' decisions
+    DebugPanel          the Show cards toggle
     Card, CommunityCards, PotDisplay, ChipStack, DealerButton,
     HandResult
 cfr/                    the engine: Rust, trained and served on the box

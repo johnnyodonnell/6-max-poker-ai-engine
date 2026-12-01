@@ -5,7 +5,7 @@ The bots' engine: a precomputed CFR strategy (a static "blueprint") for
 Everything here is Rust and is built and run on the box; this machine only
 edits code, dumps the TS parity fixtures and builds the web app. It follows
 the heads-up project's engine (`~/Code/heads-up-poker-ai-engine/cfr`),
-generalized to six seats, without live solving.
+generalized to six seats, live solving included (see "Live solving").
 
 How it plays: for each decision the engine replays the hand through the
 rules port, picks the tree for the table size (the 6-handed ladder, or the
@@ -13,7 +13,8 @@ heads-up ladder once two players are left) and the stack depth nearest the
 bot's effective stack, maps the real betting onto the abstract tree
 (off-menu sizes via the pseudo-harmonic mapping), looks up the bot's card
 group, and samples from the strategy there, turning the chosen pot fraction
-back into legal chips.
+back into legal chips. Turn and river decisions in a pot that's just the
+bot and the human are solved live instead.
 
 ## Layout
 
@@ -29,11 +30,16 @@ sixmax_cfr/       the engine:
   mccfr.rs          external-sampling MCCFR (Pluribus-style schedule)
   strategy.rs       exported strategies (1 byte per action, memory-mapped)
   engine.rs         play time: replay, seat mapping, depth choice, translation,
-                    the equity fallback
+                    the equity fallback, the table's range guesses
+  live/             live solving: subgames with dead money, vectorized DCFR,
+                    showdowns, the GPU path (cuda/river.cu, build.rs)
+  score.rs          advantage scoring: live solving against the table,
+                    decision by decision
+  lbr.rs            local best response: an exploiter in the human's seat
   eval.rs           fast matches on the abstract game; scripted bots
   toy.rs            validation games: Kuhn (2 and 3 players), Leduc
 sixmax/           the `sixmax` command line: abstraction, abscheck, tree, train,
-                  export, eval, probe, match, serve
+                  export, eval, probe, match, serve, livebench, releasetest, lbr
 scripts/          TS run with tsx: rule scenario checks, parity fixture dumper
 fixtures/         parity fixtures dumped from the TS engine (gitignored)
 box_env.sh        environment for the box (sourced by everything below)
