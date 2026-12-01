@@ -10,7 +10,7 @@ import type { EngineState } from "../engine/game";
 import { loadTable, saveTable } from "../engine/saved";
 // The bots' engine. Swap this one import to plug in a different engine
 // (engine/random.ts is the original random bot, not served).
-import { bestMove, logHand, newMatch } from "../engine/remote";
+import { bestMove, logHand, newMatch, thinkingMs } from "../engine/remote";
 import { toGameState, fromBetAction } from "../engine/adapt";
 
 // Thrown when a bot can't move; carries the state reached so far (e.g. a
@@ -24,11 +24,25 @@ class AdvanceError extends Error {
   }
 }
 
+// The bot's decision being solved live on the box: its seat, how long the
+// thinking bar runs (ms) and an id per decision (restarts the bar).
+export interface Thinking {
+  seat: number;
+  ms: number;
+  id: number;
+}
+
 // Run the engine forward until a human decision is required or the hand/match
 // ends. Bots' moves are awaited (they come from the engine service), but there
-// is no artificial pacing: the table updates once, when the run-out is done.
-// Bounded by a generous step cap purely as a runaway-loop backstop.
-async function advance(state: EngineState): Promise<EngineState> {
+// is no artificial pacing: the table updates once, when the run-out is done,
+// except before a decision the box solves live, when `onThink` gets the state
+// (so the table shows a newly dealt card while the bot thinks) and null once
+// the bot has moved. Bounded by a generous step cap purely as a runaway-loop
+// backstop.
+async function advance(
+  state: EngineState,
+  onThink: (s: EngineState | null) => void,
+): Promise<EngineState> {
   let s = state;
   for (let step = 0; step < 10000; step++) {
     if (s.phase === "street-complete") {
@@ -39,10 +53,14 @@ async function advance(state: EngineState): Promise<EngineState> {
       const actor = s.players[s.toAct];
       if (actor && !actor.isHuman) {
         let action;
+        const live = thinkingMs(s) > 0;
+        if (live) onThink(s);
         try {
           action = await bestMove(s);
         } catch (err) {
           throw new AdvanceError(err instanceof Error ? err.message : String(err), s);
+        } finally {
+          if (live) onThink(null);
         }
         s = applyAction(s, action);
         continue;
@@ -61,11 +79,14 @@ export function useGameState(): {
   retry: () => void;
   gameOver: boolean;
   isProcessingBots: boolean;
+  thinking: Thinking | null;
   engineError: string | null;
 } {
   const [engine, setEngine] = useState<EngineState>(loadTable);
   const [busy, setBusy] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
+  const [thinking, setThinking] = useState<Thinking | null>(null);
+  const thinkId = useRef(0);
   const engineRef = useRef(engine);
   // Bumped by every new run (and New Game): a bot run that finishes after
   // it has been superseded is discarded.
@@ -84,8 +105,17 @@ export function useGameState(): {
       set(start);
       setBusy(true);
       setEngineError(null);
+      const onThink = (s: EngineState | null) => {
+        if (generation.current !== my) return;
+        if (!s) {
+          setThinking(null);
+          return;
+        }
+        if (s !== engineRef.current) set(s);
+        setThinking({ seat: s.toAct, ms: thinkingMs(s), id: ++thinkId.current });
+      };
       try {
-        const end = await advance(start);
+        const end = await advance(start, onThink);
         if (generation.current !== my) return;
         set(end);
         logHand(end);
@@ -129,6 +159,7 @@ export function useGameState(): {
     newMatch();
     set(createTable());
     setBusy(false);
+    setThinking(null);
     setEngineError(null);
   }, [set]);
 
@@ -140,6 +171,7 @@ export function useGameState(): {
     retry,
     gameOver: engine.phase === "match-over",
     isProcessingBots: busy,
+    thinking,
     engineError,
   };
 }

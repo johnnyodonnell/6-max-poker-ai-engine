@@ -21,6 +21,7 @@ export default function App() {
     retry,
     gameOver,
     isProcessingBots,
+    thinking,
     engineError,
   } = useGameState();
   const [debug, setDebug] = useState(loadDebug);
@@ -43,6 +44,7 @@ export default function App() {
       gameOver={gameOver}
       onNewGame={newGame}
       isProcessingBots={isProcessingBots}
+      thinking={thinking}
       faceUp={debug}
       onToggleFaceUp={toggleDebug}
       engineError={engineError}

@@ -9,6 +9,7 @@ import DealerButton from "./DealerButton";
 import ActionPanel from "./ActionPanel";
 import HandResult from "./HandResult";
 import DebugPanel from "./DebugPanel";
+import type { Thinking } from "../hooks/useGameState";
 import { STAGE_WIDTH, STAGE_HEIGHT, BET_POS } from "./layout";
 import "./GameTable.css";
 
@@ -19,6 +20,8 @@ interface GameTableProps {
   gameOver: boolean;
   onNewGame: () => void;
   isProcessingBots?: boolean;
+  // The bot's decision being solved live (drives the thinking bar on its seat).
+  thinking?: Thinking | null;
   // Show the bots' cards face up, and the toggle for it.
   faceUp?: boolean;
   onToggleFaceUp?: () => void;
@@ -48,6 +51,7 @@ export default function GameTable({
   gameOver,
   onNewGame,
   isProcessingBots = false,
+  thinking = null,
   faceUp = false,
   onToggleFaceUp,
   engineError = null,
@@ -101,6 +105,7 @@ export default function GameTable({
               isActing={gameState.actionOnSeat === p.seat}
               showdown={gameState.showdown}
               faceUp={faceUp}
+              thinking={thinking && thinking.seat === p.seat && thinking.ms > 0 ? thinking : null}
             />
           ))}
           {handOver && (

@@ -5,6 +5,7 @@
 // engine/random.ts, stays in the code base but is not served.)
 //
 //   await bestMove(state)       // -> an Action for state.toAct
+//   thinkingMs(state)           // how long the thinking bar runs for this decision
 //   onDecision(listener)        // every decision, for the debug view
 //   logHand(state)              // send a finished hand to the box's hand log
 //   newMatch()                  // New Game: later hands get new ids
@@ -97,6 +98,28 @@ function decision(state: EngineState, d: EngineDebug): BotDecision {
   return { hand: state.handNumber, seat: p.id, name: p.name, street: state.street, options, chosen, details };
 }
 
+function humanSeat(state: EngineState): number | undefined {
+  const i = state.players.findIndex((p) => p.isHuman);
+  return i >= 0 ? i : undefined;
+}
+
+// How long the bot's thinking bar runs for the decision in `state`: about
+// twice the box's typical time for a live solve (measured 2026-11-30 on v1:
+// a turn decision ~0.8 s, a river decision ~0.5 s, on the GPU), and 0 (no
+// bar) for a table lookup (~10 ms). The box solves a decision live when it
+// is on the turn or river and the bot and the human have been the only two
+// players in the hand since the street began (cfr/sixmax_cfr/src/live,
+// `eligible`): a fold this street means a third player was in.
+export function thinkingMs(state: EngineState): number {
+  if (state.street !== "turn" && state.street !== "river") return 0;
+  const bot = state.players[state.toAct];
+  if (!bot || bot.isHuman) return 0;
+  const inHand = state.players.filter((p) => p.status === "active" || p.status === "allin");
+  if (inHand.length !== 2 || !inHand.some((p) => p.isHuman)) return 0;
+  if (state.actions.some((a) => a.street === state.street && a.type === "fold")) return 0;
+  return state.street === "turn" ? 2000 : 1200;
+}
+
 export async function bestMove(state: EngineState): Promise<Action> {
   const bot = state.toAct;
   const body = {
@@ -108,6 +131,8 @@ export async function bestMove(state: EngineState): Promise<Action> {
     hole: state.players[bot].holeCards.map((c) => c.id),
     board: state.community.map((c) => c.id),
     actions: state.actions,
+    // The box solves live only against the human.
+    humanSeat: humanSeat(state),
   };
   let res: Response;
   try {
