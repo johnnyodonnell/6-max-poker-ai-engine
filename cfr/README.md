@@ -327,6 +327,39 @@ only, with `--table-only` for a control without live solving). `sixmax lbr`
 puts a local best response in seat 0 and plays each deal against table-only
 and live bots.
 
+### Other tests (report only, 2026-12-01 to 12-02)
+
+Not gates; run after the release test passed. bb/100, 95%.
+
+| Seat 0 | Hands | Result |
+|---|---|---|
+| v1 betting 0.6× its sizes after the flop | 100,000 | score **+7.41 ± 3.30** (real hand +6.37 ± 4.70) |
+| v1 betting 1.35× its sizes | 100,000 | score **+6.90 ± 3.32** (real hand +5.22 ± 5.01) |
+| dev (8-minute 25bb run, playing 100bb stacks) | 100,000 | score **−9.02 ± 3.48** (real hand −5.61 ± 4.74) |
+| random bot, chips: live / table alone | 50,000 | +285 ± 27 / +283 ± 27 |
+| maniac, chips | 50,000 | +357 ± 36 / +348 ± 36 |
+| calling station, chips | 20,000 | +591 ± 43 / +525 ± 36 |
+
+Live solving keeps most of its edge against bet sizes off its menu. Against
+dev it loses to the table: the range guess comes from v1's 100bb table, and a
+25bb strategy at 100bb plays far from it, so the unsafe solve answers the
+wrong range. That is the known risk of unsafe re-solving with the plain
+guess; dev is an extreme case of it. The scripted bots are chips only and too
+noisy to separate live from the table.
+
+**Local best response** (`sixmax lbr`, 40,000 deals, the same deals against
+both; LBR's side, range-scored, chips in brackets):
+
+| LBR against | bb/100 (95%) |
+|---|---|
+| the table alone | +57.1 ± 7.7 (+62.5 ± 9.5) |
+| live solving | +27.5 ± 8.0 (+30.1 ± 9.9) |
+| live − table | **−29.6 ± 7.0** (−32.3 ± 8.2) |
+
+Live solving halves what the exploiter wins. A real-rules match (20,000
+hands, random stacks, live on) had all 144,838 decisions legal and 4,620 live
+solves with no failures.
+
 ## Saved runs
 
 Trained runs are too big for git, so each one is saved to a GitHub Release
