@@ -8,8 +8,8 @@ import "./PlayerSeat.css";
 
 // The drain halves its speed each time it reaches halfway to empty: it takes
 // as long to go from 1 to 1/2 as from 1/2 to 1/4, and so on, so it never runs
-// out on its own. A quarter is left at the expected solve time, i.e. each
-// halving takes half of it. The keyframes stop after THINK_HALVINGS halvings,
+// out on its own. Half is left at the expected solve time, i.e. each halving
+// takes that long. The keyframes stop after THINK_HALVINGS halvings,
 // far below a pixel.
 const THINK_HALVINGS = 40;
 const THINK_DRAIN: Keyframe[] = Array.from({ length: THINK_HALVINGS + 1 }, (_, k) => ({
@@ -22,7 +22,7 @@ function ThinkBar({ thinking, name }: { thinking: Thinking; name: string }) {
   const fill = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     fill.current?.animate(THINK_DRAIN, {
-      duration: (thinking.ms / 2) * THINK_HALVINGS,
+      duration: thinking.ms * THINK_HALVINGS,
       easing: "linear",
       fill: "forwards",
     });
