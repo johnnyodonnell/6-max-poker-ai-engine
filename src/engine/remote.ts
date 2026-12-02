@@ -105,7 +105,7 @@ function humanSeat(state: EngineState): number | undefined {
 
 // The expected time of the decision in `state`, which paces the bot's
 // thinking bar (half left at this time; it slows down after that and
-// runs out when the move comes in): about 1.5 times the idle box's typical
+// goes away when the move comes in): about 1.5 times the idle box's typical
 // live solve (measured 2026-11-30 on v1: a turn decision ~0.8 s, a river
 // decision ~0.5 s, on the GPU; ~2.3 s on the turn while long tests share the
 // box), and 0 (no bar) for a table lookup (~10 ms). The box solves a

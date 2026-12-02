@@ -3,7 +3,7 @@ import { dollars } from "../money";
 import type { Player as PlayerType, Phase } from "../types";
 import Card from "./Card";
 import { SEAT_POS, at } from "./layout";
-import { THINK_DONE_MS, type Thinking } from "../hooks/useGameState";
+import type { Thinking } from "../hooks/useGameState";
 import "./PlayerSeat.css";
 
 // The drain halves its speed each time it reaches halfway to empty: it takes
@@ -17,7 +17,7 @@ const THINK_DRAIN: Keyframe[] = Array.from({ length: THINK_HALVINGS + 1 }, (_, k
 }));
 
 // The thinking bar: drains while the box solves this seat's move, slowing
-// down so it never runs out first, then runs out quickly once the move is in.
+// down so it never runs out; it goes away wherever it is once the move is in.
 function ThinkBar({ thinking, name }: { thinking: Thinking; name: string }) {
   const fill = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -27,20 +27,6 @@ function ThinkBar({ thinking, name }: { thinking: Thinking; name: string }) {
       fill: "forwards",
     });
   }, [thinking.id, thinking.ms]);
-  useLayoutEffect(() => {
-    const el = fill.current;
-    if (!thinking.done || !el) return;
-    // Freeze the drain where it is and run out from there (scaleX to scaleX:
-    // from a matrix, the browser can't interpolate to a zero scale and jumps).
-    for (const a of el.getAnimations()) a.pause();
-    const m = getComputedStyle(el).transform;
-    const from = m && m !== "none" ? new DOMMatrixReadOnly(m).a : 1;
-    el.animate([{ transform: `scaleX(${from})` }, { transform: "scaleX(0)" }], {
-      duration: THINK_DONE_MS,
-      easing: "ease-in",
-      fill: "forwards",
-    });
-  }, [thinking.id, thinking.done]);
   return (
     <div className="seat-think" role="progressbar" aria-label={`${name} is thinking`}>
       <div ref={fill} key={thinking.id} className="seat-think-fill" />

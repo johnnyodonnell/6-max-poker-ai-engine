@@ -159,7 +159,7 @@
    box (as in the heads-up app). It starts full and drains right to left,
    halving its speed each time it gets halfway to empty (half left at the
    expected time), so it never runs out before the move; once the move
-   is in it runs out quickly. Both animations are in PlayerSeat's ThinkBar. */
+   is in it goes away wherever it is. The drain is in PlayerSeat's ThinkBar. */
 .seat-think {
   position: absolute;
   z-index: 2;
