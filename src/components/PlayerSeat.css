@@ -156,10 +156,10 @@
 }
 
 /* Thinking bar: under the plate while this seat's move is solved live on the
-   box (as in the heads-up app). It starts full and drains right to left to a
-   quarter at the expected time (10% of the fill's duration, set inline),
-   then slows down so it never runs out before the move; once the move is in
-   it runs out quickly (PlayerSeat's ThinkBar). */
+   box (as in the heads-up app). It starts full and drains right to left,
+   halving its speed each time it gets halfway to empty (a quarter left at
+   the expected time), so it never runs out before the move; once the move
+   is in it runs out quickly. Both animations are in PlayerSeat's ThinkBar. */
 .seat-think {
   position: absolute;
   z-index: 2;
@@ -182,30 +182,4 @@
   background: linear-gradient(90deg, #4fd8ec 0%, #b8f4ff 85%, #ffffff 100%);
   box-shadow: 0 0 8px rgba(110, 230, 255, 0.9);
   transform-origin: left center;
-  animation-name: seat-think-drain;
-  animation-timing-function: linear;
-  animation-fill-mode: forwards;
-}
-
-/* A quarter left at the expected time T (10%), then about T/4 divided by the
-   time so far: an eighth at 2T, a twentieth at 5T, a fortieth from 10T on. */
-@keyframes seat-think-drain {
-  0% {
-    transform: scaleX(1);
-  }
-  10% {
-    transform: scaleX(0.25);
-  }
-  20% {
-    transform: scaleX(0.125);
-  }
-  30% {
-    transform: scaleX(0.083);
-  }
-  50% {
-    transform: scaleX(0.05);
-  }
-  100% {
-    transform: scaleX(0.025);
-  }
 }

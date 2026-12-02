@@ -6,14 +6,27 @@ import { SEAT_POS, at } from "./layout";
 import { THINK_DONE_MS, type Thinking } from "../hooks/useGameState";
 import "./PlayerSeat.css";
 
-// The drain's keyframes (PlayerSeat.css) put the expected solve time at 10%
-// of the animation, so the animation runs 10 times that.
-const THINK_SPAN = 10;
+// The drain halves its speed each time it reaches halfway to empty: it takes
+// as long to go from 1 to 1/2 as from 1/2 to 1/4, and so on, so it never runs
+// out on its own. A quarter is left at the expected solve time, i.e. each
+// halving takes half of it. The keyframes stop after THINK_HALVINGS halvings,
+// far below a pixel.
+const THINK_HALVINGS = 40;
+const THINK_DRAIN: Keyframe[] = Array.from({ length: THINK_HALVINGS + 1 }, (_, k) => ({
+  transform: `scaleX(${2 ** -k})`,
+}));
 
 // The thinking bar: drains while the box solves this seat's move, slowing
 // down so it never runs out first, then runs out quickly once the move is in.
 function ThinkBar({ thinking, name }: { thinking: Thinking; name: string }) {
   const fill = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    fill.current?.animate(THINK_DRAIN, {
+      duration: (thinking.ms / 2) * THINK_HALVINGS,
+      easing: "linear",
+      fill: "forwards",
+    });
+  }, [thinking.id, thinking.ms]);
   useLayoutEffect(() => {
     const el = fill.current;
     if (!thinking.done || !el) return;
@@ -30,12 +43,7 @@ function ThinkBar({ thinking, name }: { thinking: Thinking; name: string }) {
   }, [thinking.id, thinking.done]);
   return (
     <div className="seat-think" role="progressbar" aria-label={`${name} is thinking`}>
-      <div
-        ref={fill}
-        key={thinking.id}
-        className="seat-think-fill"
-        style={{ animationDuration: `${thinking.ms * THINK_SPAN}ms` }}
-      />
+      <div ref={fill} key={thinking.id} className="seat-think-fill" />
     </div>
   );
 }
